@@ -1,0 +1,1120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>One Sword prototype</title>
+<style>
+html,body{margin:0;height:100%;background:#0d0b12;overflow:hidden}
+canvas.play{cursor:none}
+body{display:grid;place-items:center}
+#wrap{position:relative;width:min(100vw,160vh);container-type:inline-size;font:bold 16px ui-monospace,Menlo,Consolas,monospace;color:#fff}
+canvas{display:block;width:100%;height:auto}
+#menu,#lobby{position:absolute;left:0;right:0;display:flex;justify-content:center;align-items:center;gap:1.5cqw;font-size:max(12px,1.75cqw)}
+#menu{top:82%}
+#lobby{inset:0;flex-direction:column;background:#0d0b12f2;text-align:center;padding:4cqw;box-sizing:border-box}
+#lobby p{margin:0;max-width:46em;line-height:1.5;color:#c9c2d6;font-weight:normal}
+#lobby h2{margin:0;font-size:1.8em}
+#link{width:min(38em,90%);box-sizing:border-box;font:inherit;font-weight:normal;padding:.6em;background:#1d1926;color:#ffe08a;border:2px solid #3a3347;border-radius:6px;text-align:center}
+button{font:inherit;color:#0d0b12;background:#ffe08a;border:0;border-radius:6px;padding:.6em 1.1em;cursor:pointer}
+button.alt{background:#3a3347;color:#fff}
+button:focus-visible,#link:focus-visible{outline:3px solid #fff;outline-offset:2px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="wrap">
+<canvas id="c" width="960" height="600"></canvas>
+<div id="menu"><button data-go="bot">1 Play with bot</button><button data-go="local">2 Same screen</button><button data-go="online">3 Online with a friend</button></div>
+<div id="lobby" hidden>
+<h2 id="lobbyTitle"></h2><p id="lobbyText" role="status"></p>
+<input id="link" readonly aria-label="Invite link">
+<div><button id="lobbyMain"></button> <button id="lobbyBack" class="alt">Back</button></div>
+</div>
+</div>
+<script>
+// ---------- Tuning: change these to alter the feel ----------
+const T = {
+  playerSpeed: 252, enemySpeed: 0.85, playerHP: 5, hurtInvuln: 1.0,
+  dodgeSpeed: 560, dodgeTime: 0.17, dodgeCooldown: 0.6,
+  holdToThrow: 0.17, throwSpeed: 820, throwDamage: 2, catchRadius: 32,
+  swingRange: 62, swingArc: 1.25, swingDamage: 1, swingCooldown: 0.28,
+  shoveRange: 58, shoveForce: 520, shoveStun: 0.9, shoveCooldown: 0.45,
+  reviveTime: 1.6,
+  // Chain meter: 0 to chainMax. Each caught pass fills it, a missed pass empties it.
+  chainMax: 5, chainPass: 0.5, chainHit: 1, chainExtraHit: 0.25, chainMinDist: 120,
+  chainGrace: 2.5, chainDrain: 1.2,          // seconds before it drains, then levels lost per second
+  perfectWindow: 0.12, perfectBonus: 0.5,    // seconds before arrival that a tap counts, extra meter
+  blastRadius: 72, blastForce: 340,          // shockwave when you catch
+  // Feel. Set any of these to 0 to switch it off.
+  shake: 1, kick: 1, zoom: 1, warp: 1, flash: 1, slowmo: 1,
+  approachDist: 85, approachSlow: 0.55,      // time slows as the sword reaches the catcher
+  chainSpeed: 0.2, chainCharge: 0.12,        // per level: faster flight, shorter hold
+};
+if (matchMedia('(prefers-reduced-motion: reduce)').matches) Object.assign(T, { shake: 0.2, kick: 0.2, zoom: 0, warp: 0, flash: 0 });
+const W = 960, H = 600, WALL = 36, TOP = 64;
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+// Copy of the frame for the warp to read from; reading the live canvas smears.
+const snap = document.createElement('canvas'); snap.width = W; snap.height = H;
+const sg = snap.getContext('2d');
+const COL = ['#4fd6c2', '#ffa552'];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const rand = (a, b) => a + Math.random() * (b - a);
+const angDiff = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
+
+// ---------- Upgrades ----------
+// Every upgrade belongs to one player. Sword upgrades work while that player throws, swings or catches.
+const UP = {
+  triple: { g: 'sword', n: 'Triplet', max: 2, d: l => `Your throws launch ${1 + 2 * l} swords in a fan` },
+  bounce: { g: 'sword', n: 'Rebound', max: 2, d: l => `Your missed throws bounce to your partner ${l > 1 ? 'twice' : 'once'}` },
+  fire: { g: 'sword', n: 'Ember Trail', max: 3, d: l => `Your throws leave fire for ${(0.8 + 0.7 * l).toFixed(1)}s` },
+  big: { g: 'sword', n: 'Giant Blade', max: 3, d: l => `+${30 * l}% sword size in your hands` },
+  sharp: { g: 'sword', n: 'Whetstone', max: 3, d: l => `+${l} damage on your throws` },
+  shock: { g: 'sword', n: 'Shockwave', max: 2, d: l => `Your catch blasts are wider, deal ${l} damage` },
+  frost: { g: 'sword', n: 'Frostbite', max: 1, d: () => 'Your sword hits slow enemies by 45%' },
+  worms: { g: 'passive', n: 'Worm Friends', max: 3, d: l => `${15 * l}% chance to summon a worm on kill` },
+  zap: { g: 'passive', n: 'Live Wire', max: 3, d: l => `Your perfect catches zap ${1 + 2 * l} enemies` },
+  thorns: { g: 'passive', n: 'Thorns', max: 2, d: l => `When hit, blast nearby enemies for ${2 * l}` },
+  vamp: { g: 'passive', n: 'Bloodthirst', max: 2, d: l => `${5 * l}% chance to heal on kill` },
+  bash: { g: 'passive', n: 'Shoulder Bash', max: 2, d: l => `Your shoves deal ${l} damage` },
+  move: { g: 'stat', n: 'Quick Feet', max: 4, d: l => `+${10 * l}% move speed` },
+  reach: { g: 'stat', n: 'Long Arms', max: 3, d: l => `+${25 * l}% catch range` },
+  timing: { g: 'stat', n: 'Steady Hands', max: 2, d: l => `+${30 * l}% perfect catch window` },
+  keep: { g: 'stat', n: 'Momentum', max: 3, d: l => `Chain meter lasts ${30 * l}% longer` },
+  hp: { g: 'stat', n: 'Big Heart', max: 3, d: l => `+${l} max heart, and heal fully` },
+  dodge: { g: 'stat', n: 'Light Step', max: 2, d: l => `Dodge recovers ${25 * l}% faster` },
+  medic: { g: 'stat', n: 'Medic', max: 1, d: () => 'Revive your partner twice as fast' },
+};
+const GCOL = { sword: '#ffe08a', passive: '#c79bff', stat: '#8ee58a' };
+let pick = null, picked = true, shots = [], fires = [], worms = [], nextId = 1;
+const L = (p, id) => p.lv[id] || 0;
+const catchR = p => T.catchRadius * (1 + 0.25 * L(p, 'reach'));
+const perfectWin = p => T.perfectWindow * (1 + 0.3 * L(p, 'timing'));
+const maxHp = p => T.playerHP + L(p, 'hp');
+const bladeSize = p => 1 + 0.3 * L(p, 'big');
+
+// Three different cards: one sword upgrade, one personal upgrade, one of either.
+function offer(p) {
+  const pool = Object.keys(UP).filter(k => L(p, k) < UP[k].max), out = [];
+  for (const want of [k => UP[k].g === 'sword', k => UP[k].g !== 'sword', () => true, () => true, () => true]) {
+    const from = pool.filter(k => !out.includes(k) && want(k));
+    if (from.length && out.length < 3) out.push(from[Math.floor(Math.random() * from.length)]);
+  }
+  return out;
+}
+function openPick() {
+  picked = true;
+  const offers = players.map(offer);
+  if (offers.some(o => !o.length)) return;
+  pick = { offers, sel: [0, 0], lock: [false, false], t: 0 };
+  for (const p of players) { p.wasAct = true; p.navY = 0; p.hold = 0; }
+  state = 'pick'; beep(523, 0.12, 'triangle', 0.08); beep(784, 0.25, 'triangle', 0.06);
+}
+const cardRect = (i, k) => ({ x: i ? 495 : 85, y: 165 + k * 122, w: 380, h: 106 });   // one column per player
+function pickTick(dt) {
+  pick.t += dt;
+  for (const p of players) {
+    const i = p.i, n = pick.offers[i].length;
+    if (bot && i === 1) {
+      if (!pick.lock[1] && pick.t > 0.8) { pick.sel[1] = Math.floor(Math.random() * n); pick.lock[1] = true; }
+      continue;
+    }
+    const inp = getInput(p, dt), nav = Math.abs(inp.y) > 0.5 ? Math.sign(inp.y) : 0;
+    let sel = pick.sel[i];
+    if (nav && nav !== p.navY) sel = (sel + nav + n) % n;
+    else if (inp.hover >= 0 && inp.hover < n) sel = inp.hover;
+    p.navY = nav;
+    if (sel !== pick.sel[i]) { pick.sel[i] = sel; pick.lock[i] = false; beep(440, 0.04, 'triangle', 0.05); }
+    if (inp.act && !p.wasAct && pick.t > 0.35) { pick.lock[i] = !pick.lock[i]; beep(pick.lock[i] ? 660 : 330, 0.08, 'triangle', 0.08); }
+    p.wasAct = inp.act;
+  }
+  queued.clear();
+  if (!pick.lock[0] || !pick.lock[1]) return;
+  const got = pick.offers.map((o, i) => o[pick.sel[i]]);
+  for (const p of players) {
+    const id = got[p.i]; p.lv[id] = L(p, id) + 1;
+    if (id === 'hp') p.hp = maxHp(p);
+    say(p.x, p.y - 44, UP[id].n, GCOL[UP[id].g], 16, 1.3);
+  }
+  for (const p of players) { ring(p.x, p.y, 10, 90, 0.5, COL[p.i], 8); p.wasAct = true; }
+  beep(659, 0.15, 'triangle', 0.09); beep(988, 0.35, 'triangle', 0.08);
+  pick = null; state = 'play';
+}
+
+// ---------- Sound ----------
+let ac;
+function beep(f, d = 0.08, type = 'square', v = 0.05, slide = 0) {
+  if (!ac || ac.state !== 'running') return;
+  const o = ac.createOscillator(), a = ac.createGain(), t = ac.currentTime;
+  o.type = type; o.frequency.setValueAtTime(f, t);
+  if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, f + slide), t + d);
+  a.gain.setValueAtTime(v, t); a.gain.exponentialRampToValueAtTime(0.0001, t + d);
+  o.connect(a).connect(ac.destination); o.start(t); o.stop(t + d);
+}
+
+function noise(d = 0.1, v = 0.12, freq = 900) {
+  if (!ac || ac.state !== 'running') return;
+  const b = ac.createBuffer(1, ac.sampleRate * d, ac.sampleRate), c = b.getChannelData(0);
+  for (let i = 0; i < c.length; i++) c[i] = (Math.random() * 2 - 1) * (1 - i / c.length) ** 2;
+  const n = ac.createBufferSource(), f = ac.createBiquadFilter(), a = ac.createGain();
+  n.buffer = b; f.type = 'lowpass'; f.frequency.value = freq; a.gain.value = v;
+  n.connect(f).connect(a).connect(ac.destination); n.start();
+}
+
+// ---------- Feel: these run on real time, so they keep moving during slow motion ----------
+const fx = { rings: [], bolts: [], slowT: 0, slowS: 1, zoom: 0, zx: W / 2, zy: H / 2, camX: 0, camY: 0, flash: 0 };
+function ring(x, y, r0, r1, t, c, w = 6, warp = 0) { fx.rings.push({ x, y, r0, r1, t, m: t, c, w, warp }); }
+function slow(scale, t) { if (T.slowmo && (fx.slowT <= 0 || scale <= fx.slowS)) { fx.slowS = scale; fx.slowT = t; } }
+function kick(a, n) { fx.camX += Math.cos(a) * n * T.kick; fx.camY += Math.sin(a) * n * T.kick; }
+function punch(x, y, n) { fx.zoom = Math.max(fx.zoom, n * T.zoom); fx.zx = x; fx.zy = y; }
+function updateFx(dt) {
+  shake = Math.max(0, shake - dt * 30); fx.slowT -= dt; fx.flash = Math.max(0, fx.flash - dt * 4);
+  const k = Math.pow(0.8, dt * 60); fx.zoom *= k; fx.camX *= k; fx.camY *= k;
+  for (const o of fx.rings) o.t -= dt;
+  fx.rings = fx.rings.filter(o => o.t > 0);
+  for (const o of fx.bolts) o.t -= dt;
+  fx.bolts = fx.bolts.filter(o => o.t > 0);
+  for (const p of players) p.sq *= Math.pow(0.84, dt * 60);
+}
+function rumble(i, strong, ms) {
+  if (net.role && i !== me()) return;
+  try { padFor(i)?.vibrationActuator?.playEffect('dual-rumble', { duration: ms, strongMagnitude: strong, weakMagnitude: strong * 0.6 })?.catch?.(() => {}); } catch {}
+}
+function padFor(i) {
+  const pads = [...(navigator.getGamepads?.() || [])].filter(Boolean);
+  if (net.role) return i === me() ? pads[0] : null;
+  // One pad: it drives P2, or P1 when playing with the bot. Two pads: one each.
+  return pads.length > 1 ? pads[i] : (i === (bot ? 0 : 1) ? pads[0] : null);
+}
+
+// ---------- Input ----------
+const keys = new Set(), queued = new Set();
+const MAP = [
+  { u: ['KeyW'], d: ['KeyS'], l: ['KeyA'], r: ['KeyD'], act: ['Space', 'Mouse0'], dodge: ['ShiftLeft', 'Mouse2'] },
+  { u: ['ArrowUp'], d: ['ArrowDown'], l: ['ArrowLeft'], r: ['ArrowRight'], act: ['Enter'], dodge: ['ShiftRight', 'Slash'] },
+];
+const mouse = { x: W / 2, y: H / 2 };
+let p1Aim = 'none';                            // whichever P1 used last: 'mouse' or 'pad'
+function wakeAudio() {
+  if (!ac) try { ac = new AudioContext(); } catch {}
+  if (ac && ac.state === 'suspended') ac.resume();
+}
+function trackMouse(e) {
+  const b = cv.getBoundingClientRect();
+  mouse.x = (e.clientX - b.left) * W / b.width; mouse.y = (e.clientY - b.top) * H / b.height; p1Aim = 'mouse'; mouse.moved = true;
+}
+addEventListener('mousemove', trackMouse);
+addEventListener('mousedown', e => { wakeAudio(); if (e.target !== cv) return; trackMouse(e); wakeAudio(); keys.add('Mouse' + e.button); queued.add('Mouse' + e.button); });
+addEventListener('mouseup', e => keys.delete('Mouse' + e.button));
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('keydown', e => {
+  if (e.target.closest?.('button,input')) return;
+  if (/^(Arrow|Space|Enter|Slash)/.test(e.code)) e.preventDefault();
+  if (e.repeat) return;
+  wakeAudio();
+  keys.add(e.code); queued.add(e.code);
+  if (state === 'title') {
+    if (!lobby.hidden) return;
+    const go = { Digit1: 'bot', Digit2: 'local', Digit3: 'online' }[e.code];
+    if (go) menuGo(go);
+  } else if (e.code === 'Escape') command('pause');
+  else if (e.code === 'KeyR') command('restart');
+  else if (e.code === 'KeyT' && (state === 'over' || state === 'pause')) leave();
+});
+// Pause and restart. Online, the guest asks the host.
+function command(c) {
+  if (net.role === 'guest') return netSend({ k: 'cmd', c });
+  if (c === 'pause') {
+    if (state === 'pause') { if (net.role && !net.open) return; state = pick ? 'pick' : 'play'; }
+    else if (state === 'play' || state === 'pick') state = 'pause';
+  } else if (c === 'hide') { if (state === 'play' || state === 'pick') state = 'pause'; }
+  else if (c === 'restart' && (state === 'over' || state === 'pause') && (!net.role || net.open)) start(bot);
+}
+function leave() { netClose(); state = 'title'; showMenu(); }
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => { keys.clear(); if (!net.role) command('hide'); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && net.role) { keys.clear(); command('hide'); if (net.role === 'host') sendSnapshot(); } });
+
+function readInput(i) {
+  const m = MAP[i], on = a => a.some(k => keys.has(k) || queued.has(k));
+  const r = { x: on(m.r) - on(m.l), y: on(m.d) - on(m.u), act: on(m.act), dodge: on(m.dodge), aim: null, hover: -1 };
+  const pad = padFor(i);
+  if (pad) {
+    const b = n => pad.buttons[n]?.pressed;
+    const ax = pad.axes[0] || 0, ay = pad.axes[1] || 0;
+    if (Math.hypot(ax, ay) > 0.25) { r.x = ax; r.y = ay; }
+    if (b(14)) r.x = -1; if (b(15)) r.x = 1; if (b(12)) r.y = -1; if (b(13)) r.y = 1;
+    r.act ||= b(0) || b(2) || b(7); r.dodge ||= b(1) || b(5) || b(6);
+    const rx = pad.axes[2] || 0, ry = pad.axes[3] || 0;
+    if (Math.hypot(rx, ry) > 0.35) { r.aim = Math.atan2(ry, rx); if (i === 0) p1Aim = 'pad'; }
+    else if (i === 0 && Math.hypot(ax, ay) > 0.25) p1Aim = 'pad';
+  }
+  if (i === 0 && p1Aim === 'mouse') r.aim = Math.atan2(mouse.y - players[me()].y, mouse.x - players[me()].x);
+  if (i === 0 && pick && mouse.moved) {
+    r.hover = pick.offers[me()].findIndex((_, k) => { const c = cardRect(me(), k); return mouse.x > c.x && mouse.x < c.x + c.w && mouse.y > c.y && mouse.y < c.y + c.h; });
+    mouse.moved = false;
+  }
+  const l = Math.hypot(r.x, r.y);
+  if (l > 1) { r.x /= l; r.y /= l; }
+  return r;
+}
+
+function getInput(p, dt) {
+  if (bot && p.i === 1) return botInput(p, dt);
+  return net.role === 'host' && p.i === 1 ? netInput() : readInput(p.i);
+}
+
+// ---------- State ----------
+let state = 'title', bot = false, players, sword, foes, bolts, parts, texts;
+let wave, waveT, heat, heatT, combo, bestCombo, kills, shake, stop, time = 0;
+
+function start(withBot) {
+  bot = withBot;
+  players = [0, 1].map(i => ({
+    i, x: W / 2 + (i ? 130 : -130), y: H / 2 + 20, r: 15, hp: T.playerHP, face: i ? Math.PI : 0,
+    inv: 0, dodgeT: 0, dodgeCd: 0, dx: 0, dy: 0, hold: 0, wasAct: false, wasDodge: false,
+    cd: 0, anim: 0, animKind: '', down: false, revive: 0, kx: 0, ky: 0, think: 0, sq: 0, sqA: 0, tryT: -1, lv: {}, navY: 0, pf: 0, caughtT: -9, caughtTid: 0, noSwing: false,
+  }));
+  pick = null; picked = true; shots = []; fires = []; worms = [];
+  showMenu(false);
+  sword = { mode: 'held', by: 0, x: 0, y: 0, vx: 0, vy: 0, spin: 0, tid: 0, bounces: 0, hit: new Set(), trail: [] };
+  foes = []; bolts = []; parts = []; texts = [];
+  wave = 0; waveT = 1.2; combo = 0; heat = 0; heatT = 0; bestCombo = 0; kills = 0; shake = 0; stop = 0;
+  Object.assign(fx, { rings: [], bolts: [], slowT: 0, zoom: 0, camX: 0, camY: 0, flash: 0 });
+  state = 'play';
+}
+
+function spawnWave() {
+  wave++;
+  const n = Math.min(2 + Math.ceil(wave * 1.5), 26), tough = Math.floor(wave / 4 + (wave / 10) ** 2), spit = Math.min(Math.floor(wave / 2), 6);
+  for (let k = 0; k < n; k++) {
+    const kind = k < spit ? 'spitter' : 'skeleton';
+    let x, y, tries = 0;
+    do { x = rand(WALL + 25, W - WALL - 25); y = rand(TOP + 25, H - WALL - 25); }
+    while (tries++ < 50 && players.some(p => Math.hypot(p.x - x, p.y - y) < 190));
+    foes.push({
+      id: nextId++, kind, x, y, r: kind === 'spitter' ? 15 : 14, hp: (kind === 'spitter' ? 2 : 3) + tough,
+      speed: kind === 'spitter' ? 70 : rand(80, 105) + wave * 2, spawn: 0.8 + k * 0.07,
+      stun: 0, kx: 0, ky: 0, wind: 0, cd: rand(0.6, 2), flash: 0, a: 0, chill: 0, burn: 0,
+    });
+  }
+  say(W / 2, 130, 'WAVE ' + wave, '#fff', 30, 1.4);
+}
+function say(x, y, s, c = '#fff', size = 16, t = 0.8) { texts.push({ x, y, s, c, size, t, m: t }); }
+function burst(x, y, c, n = 10, sp = 220) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, 7), v = rand(sp * 0.3, sp), t = rand(0.2, 0.5);
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, c, t, m: t });
+  }
+}
+function keepIn(o) {
+  o.x = clamp(o.x, WALL + o.r, W - WALL - o.r);
+  o.y = clamp(o.y, TOP + o.r, H - WALL - o.r);
+}
+
+// ---------- Combat ----------
+// soft hits (fire, worms) skip the freeze and knockback.
+function hitFoe(f, dmg, a, force, by = null, soft = false) {
+  if (f.hp <= 0) return;
+  f.hp -= dmg; f.flash = 0.1;
+  if (!soft) {
+    f.wind = 0; f.stun = Math.max(f.stun, 0.25); f.kx = Math.cos(a) * force; f.ky = Math.sin(a) * force;
+    stop = Math.max(stop, 0.035); shakeTo(4);
+  }
+  if (f.hp <= 0) {
+    kills++; ring(f.x, f.y, 6, 42, 0.22, '#ffffff', 4); noise(0.09, 0.1, 1400);
+    if (foes.every(o => o.hp <= 0)) { slow(0.25, 0.4); punch(f.x, f.y, 0.07); ring(f.x, f.y, 10, 260, 0.6, '#ffe08a', 8, 1); }
+    burst(f.x, f.y, f.kind === 'spitter' ? '#b77bff' : '#e8e2d0', 16, 300);
+    beep(150, 0.14, 'sawtooth', 0.06, -90);
+    if (by) onKill(by, f, soft);
+  } else { burst(f.x, f.y, '#fff', soft ? 2 : 5); beep(280, 0.06, 'square', soft ? 0.015 : 0.04, -100); }
+}
+function onKill(p, f, soft) {
+  if (!soft && worms.length < 8 && Math.random() < 0.15 * L(p, 'worms')) {
+    worms.push({ id: nextId++, x: f.x, y: f.y, r: 8, a: rand(0, 6), t: 9, cd: 0.3, by: p.i });
+    say(f.x, f.y - 20, 'worm!', '#ff9ecb', 14);
+  }
+  if (!p.down && p.hp < maxHp(p) && Math.random() < 0.05 * L(p, 'vamp')) { p.hp++; say(p.x, p.y - 34, '+1', '#8ee58a', 18); }
+}
+function hurt(p, fromX, fromY) {
+  if (p.inv > 0 || p.dodgeT > 0 || p.down) return false;
+  p.hp--; p.inv = T.hurtInvuln;
+  if (L(p, 'thorns')) {
+    ring(p.x, p.y, 10, 110, 0.35, '#ff9ecb', 8);
+    for (const f of foes) if (f.spawn <= 0 && dist(p, f) < 110 + f.r) hitFoe(f, 2 * L(p, 'thorns'), Math.atan2(f.y - p.y, f.x - p.x), 380, p);
+  }
+  const a = Math.atan2(p.y - fromY, p.x - fromX);
+  p.kx = Math.cos(a) * 320; p.ky = Math.sin(a) * 320;
+  shakeTo(9); stop = 0.06; burst(p.x, p.y, '#ff4d5e', 12); beep(110, 0.2, 'sawtooth', 0.08, -60);
+  if (p.hp <= 0) {
+    p.down = true; p.revive = 0; p.hold = 0;
+    if (sword.mode === 'held' && sword.by === p.i) { dropSword(p.x, p.y); breakChain(); }
+    say(p.x, p.y - 30, 'DOWN!', '#ff4d5e', 20, 1.2);
+    if (players.every(q => q.down)) state = 'over';
+  }
+  return true;
+}
+const holdTime = () => T.holdToThrow * (1 - T.chainCharge * heat);
+const throwSpeed = () => T.throwSpeed * (1 + T.chainSpeed * heat);
+function breakChain() { heat = 0; heatT = 0; combo = 0; }
+function dropSword(x, y) { sword.mode = 'ground'; sword.x = x; sword.y = y; sword.trail = []; }
+function shakeTo(v) { shake = Math.max(shake, v); }
+function flash(v) { fx.flash = v * T.flash; }
+function dust(x, y, a, h, c) {                             // thrown out behind the thrower
+  for (let i = 0; i < 8 + h * 10; i++) {
+    const b = a + Math.PI + rand(-0.6, 0.6), v = rand(80, 260 + h * 200), t = rand(0.15, 0.4);
+    parts.push({ x, y, vx: Math.cos(b) * v, vy: Math.sin(b) * v, c, t, m: t });
+  }
+}
+function bolt(x1, y1, x2, y2) { fx.bolts.push({ x1, y1, x2, y2, t: 0.18 }); }
+function throwSword(p) {
+  const q = players[1 - p.i], a = Math.atan2(q.y - p.y, q.x - p.x), v = throwSpeed();
+  Object.assign(sword, { mode: 'fly', by: p.i, x: p.x, y: p.y, sx: p.x, sy: p.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, hit: new Set(), trail: [], bounces: 0, tid: sword.tid + 1, fireD: 0 });
+  for (let k = 1; k <= L(p, 'triple'); k++) for (const sgn of [-1, 1]) {
+    const b = a + sgn * 0.2 * k;
+    shots.push({ id: nextId++, x: p.x, y: p.y, vx: Math.cos(b) * v * 0.9, vy: Math.sin(b) * v * 0.9, by: p.i, hit: new Set() });
+  }
+  const h = heat / T.chainMax;
+  sword.lucky = Math.random() < 0.35;                      // will the bot volley this one?
+  for (const o of players) o.tryT = -1;
+  p.kx -= Math.cos(a) * 130; p.ky -= Math.sin(a) * 130; p.sq = 0.35 + h * 0.2; p.sqA = a;
+  ring(p.x, p.y, 12, 58 + h * 40, 0.25, COL[p.i], 5 + h * 4);
+  dust(p.x, p.y, a, h, COL[p.i]);
+  shakeTo(2 + h * 3); kick(a, 7 + h * 8); rumble(p.i, 0.3 + h * 0.3, 70); noise(0.08, 0.07 + h * 0.05, 2600);
+  p.face = a; p.cd = 0.15; beep(500 + heat * 80, 0.12, 'triangle', 0.08, 500);
+}
+function catchSword(q) {
+  const n = sword.hit.size, a = Math.atan2(sword.vy, sword.vx);
+  const perfect = q.pf === sword.tid || (q.tryT >= 0 && time - q.tryT <= perfectWin(q));
+  sword.mode = 'held'; sword.by = q.i; sword.trail = []; q.cd = 0;
+  q.caughtT = time; q.caughtTid = sword.tid;
+  q.wasAct = false;                                        // already holding action? the next throw starts charging
+  // Point-blank passes only count if they hit something.
+  if (n || perfect || Math.hypot(q.x - sword.sx, q.y - sword.sy) >= T.chainMinDist) {
+    addHeat(q, n ? T.chainHit + (n - 1) * T.chainExtraHit : T.chainPass);
+    combo++; bestCombo = Math.max(bestCombo, combo);
+    if (n > 1 && !perfect && heat < T.chainMax) say(q.x, q.y - 62, n + ' HITS!', COL[q.i], 16 + Math.min(n * 2, 12));
+  }
+  const h = heat / T.chainMax, R = T.blastRadius + h * 45 + L(q, 'shock') * 25;
+  for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && dist(q, f) < R + f.r) {
+    const b = Math.atan2(f.y - q.y, f.x - q.x), force = T.blastForce * (1 + h * 0.6);
+    if (L(q, 'shock')) hitFoe(f, L(q, 'shock'), b, force, q);
+    else { f.kx = Math.cos(b) * force; f.ky = Math.sin(b) * force; f.wind = 0; }
+    f.stun = Math.max(f.stun, 0.4);
+  }
+  ring(q.x, q.y, 14, R, 0.32, COL[q.i], 9 + h * 6, h >= 1 ? 1 : 0);
+  burst(q.x, q.y, COL[q.i], 10 + Math.round(h * 14), 260 + h * 200);
+  q.kx += Math.cos(a) * (110 + h * 120); q.ky += Math.sin(a) * (110 + h * 120); q.sq = -0.4 - h * 0.15; q.sqA = a;
+  stop = Math.max(stop, 0.035); slow(0.5, 0.06); shakeTo(3.5 + h * 4); kick(a, 9 + h * 8); punch(q.x, q.y, 0.025 + h * 0.02);
+  rumble(q.i, 0.5 + h * 0.3, 90);
+  beep(chainNote(), 0.16, 'triangle', 0.11); beep(75, 0.14, 'sine', 0.2, -35); noise(0.06, 0.12, 3200);
+  if (perfect) perfectCatch(q);
+}
+// Pitch climbs a scale with the chain, so a long rally sounds like it is building.
+const chainNote = () => 392 * Math.pow(2, [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24][Math.min(combo, 10)] / 12);
+function addHeat(q, v) {
+  const before = heat;
+  heat = Math.min(T.chainMax, heat + v);
+  heatT = T.chainGrace * (1 + 0.15 * (L(players[0], 'keep') + L(players[1], 'keep')));
+  if (heat === T.chainMax && before < T.chainMax) say(q.x, q.y - 84, 'MAX SPEED!', '#ff8a5c', 24, 1);
+}
+// Everything a perfect catch adds on top. Online it can land a moment after the catch itself.
+function perfectCatch(q) {
+  q.pf = 0; q.caughtTid = 0; addHeat(q, T.perfectBonus);
+  q.hold = T.holdToThrow;                                  // fully charged: a tap volleys, a hold keeps it ready
+  const h = heat / T.chainMax, R = T.blastRadius + h * 45 + 30 + L(q, 'shock') * 25;
+  for (const f of foes) if (f.spawn <= 0 && dist(q, f) < R + f.r) hitFoe(f, 1, Math.atan2(f.y - q.y, f.x - q.x), T.blastForce * (1 + h * 0.6), q);
+  if (L(q, 'zap')) {
+    const near = foes.filter(f => f.spawn <= 0 && f.hp > 0).sort((a, b) => dist(q, a) - dist(q, b)).slice(0, 1 + 2 * L(q, 'zap'));
+    for (const f of near) { bolt(q.x, q.y, f.x, f.y); hitFoe(f, 2, Math.atan2(f.y - q.y, f.x - q.x), 120, q); }
+    if (near.length) noise(0.15, 0.14, 6000);
+  }
+  say(q.x, q.y - 62, 'PERFECT!', '#fff', 22, 0.7);
+  ring(q.x, q.y, 14, R, 0.32, COL[q.i], 9 + h * 6, 1); ring(q.x, q.y, 6, R * 1.5, 0.45, '#ffffff', 5);
+  flash(0.22); burst(q.x, q.y, '#ffffff', 14, 420);
+  stop = Math.max(stop, 0.07); slow(0.25, 0.13); shakeTo(7 + h * 4); punch(q.x, q.y, 0.06 + h * 0.02); rumble(q.i, 1, 160);
+  beep(chainNote() * 1.5, 0.22, 'triangle', 0.09); beep(chainNote() * 2, 0.3, 'sine', 0.07);
+}
+function swing(p) {
+  p.cd = T.swingCooldown; p.anim = 0.16; p.animKind = 'swing'; beep(360, 0.07, 'triangle', 0.06, -200);
+  for (const f of foes) if (f.spawn <= 0 && dist(p, f) < T.swingRange * bladeSize(p) + f.r) {
+    const a = Math.atan2(f.y - p.y, f.x - p.x);
+    if (dist(p, f) < p.r + f.r || Math.abs(angDiff(a, p.face)) < T.swingArc) { hitFoe(f, T.swingDamage, a, 260, p); if (L(p, 'frost')) f.chill = 2.5; }
+  }
+}
+function shove(p) {
+  p.cd = T.shoveCooldown; p.anim = 0.16; p.animKind = 'shove'; beep(200, 0.08, 'sine', 0.09, -80);
+  for (const f of foes) if (f.spawn <= 0 && dist(p, f) < T.shoveRange + f.r) {
+    const a = Math.atan2(f.y - p.y, f.x - p.x);
+    if (dist(p, f) < p.r + f.r || Math.abs(angDiff(a, p.face)) < 1.4) {
+      f.stun = T.shoveStun; f.wind = 0; f.kx = Math.cos(a) * T.shoveForce; f.ky = Math.sin(a) * T.shoveForce;
+      burst(f.x, f.y, '#fff', 4); shakeTo(3);
+      if (L(p, 'bash')) hitFoe(f, L(p, 'bash'), a, T.shoveForce, p);
+    }
+  }
+}
+
+// ---------- Bot partner ----------
+function botInput(p, dt) {
+  const q = players[1 - p.i], out = { x: 0, y: 0, act: false, dodge: false };
+  const has = sword.mode === 'held' && sword.by === p.i;
+  const live = foes.filter(f => f.spawn <= 0);
+  const near = live.reduce((b, f) => !b || dist(p, f) < dist(p, b) ? f : b, null);
+  const go = (x, y, gap = 6) => { const d = Math.hypot(x - p.x, y - p.y); if (d > gap) { out.x = (x - p.x) / d; out.y = (y - p.y) / d; } };
+  p.think -= dt;
+  // Dodge sideways from lunges and incoming bolts.
+  const threat = live.find(f => f.kind === 'skeleton' && f.wind > 0 && f.wind < 0.12 && dist(p, f) < 80)
+    || bolts.find(b => dist(p, b) < 75 && (p.x - b.x) * b.vx + (p.y - b.y) * b.vy > 0);
+  if (threat && p.dodgeCd <= 0 && !p.wasDodge) {
+    const a = Math.atan2(p.y - threat.y, p.x - threat.x) + 0.9;
+    return { x: Math.cos(a), y: Math.sin(a), act: false, dodge: true };
+  }
+  if (sword.mode === 'fly' && sword.by !== p.i) {                       // hold still to catch, sometimes volley
+    out.act = sword.lucky && dist(p, sword) - catchR(p) < Math.hypot(sword.vx, sword.vy) * 0.06;
+    return out;
+  }
+  if (has) {
+    if (q.down) { out.act = p.think < 0.4; if (p.think <= 0) p.think = 0.7; go(q.x, q.y, 60); return out; }
+    const d = dist(p, q), ux = (q.x - p.x) / d, uy = (q.y - p.y) / d;
+    const lined = live.filter(f => { const t = (f.x - p.x) * ux + (f.y - p.y) * uy; return t > 0 && t < d && Math.abs((f.x - p.x) * uy - (f.y - p.y) * ux) < f.r + 14; }).length;
+    if (p.hold > 0) { out.act = !p.tap && p.hold < holdTime() + 0.05; return out; }
+    p.tap = false;
+    if (near && dist(p, near) < 60 && p.cd <= 0 && !p.wasAct) {          // close enough: quick swing
+      const a = Math.atan2(near.y - p.y, near.x - p.x);
+      p.tap = true; return { x: Math.cos(a) * 0.3, y: Math.sin(a) * 0.3, act: true, dodge: false };
+    }
+    if (p.think <= 0 && lined) { out.act = true; p.think = 0.5; return out; }
+    if (near) go(near.x, near.y, live.length <= 3 || p.think < -3 ? 40 : 200);  // hunt down stragglers
+    return out;
+  }
+  if (q.down && dist(p, q) > 30) { go(q.x, q.y, 20); }
+  else if (q.down) return out;
+  else if (sword.mode === 'ground' && dist(p, sword) < dist(q, sword)) go(sword.x, sword.y, 2);
+  else if (live.length) {                                               // stand so foes are between us
+    const cx = live.reduce((s, f) => s + f.x, 0) / live.length, cy = live.reduce((s, f) => s + f.y, 0) / live.length;
+    const a = Math.atan2(cy - q.y, cx - q.x), d = Math.hypot(cx - q.x, cy - q.y) + 130;
+    go(clamp(q.x + Math.cos(a) * d, 80, W - 80), clamp(q.y + Math.sin(a) * d, 110, H - 80), 20);
+  } else go(q.x + (p.x > q.x ? 200 : -200), q.y, 40);
+  if (near && dist(p, near) < 62 && p.think <= 0) { p.face = Math.atan2(near.y - p.y, near.x - p.x); out.x = Math.cos(p.face) * .3; out.y = Math.sin(p.face) * .3; out.act = !p.wasAct; p.think = 0.5; }
+  return out;
+}
+
+// ---------- Update ----------
+function updateParts(dt) {
+  const k = Math.pow(0.93, dt * 60);
+  for (const p of parts) { p.t -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= k; p.vy *= k; }
+  parts = parts.filter(p => p.t > 0);
+  for (const t of texts) { t.t -= dt; t.y -= 22 * dt; }
+  texts = texts.filter(t => t.t > 0);
+}
+// Side blades, fire patches and worms
+function updateExtras(dt) {
+  for (const o of shots) {
+    o.x += o.vx * dt; o.y += o.vy * dt;
+    if (o.x < WALL || o.x > W - WALL || o.y < TOP || o.y > H - WALL) o.dead = true;
+    for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && !o.hit.has(f) && dist(o, f) < f.r + 13 * bladeSize(players[o.by])) {
+      o.hit.add(f); hitFoe(f, 1 + L(players[o.by], 'sharp'), Math.atan2(o.vy, o.vx), 140, players[o.by]); if (L(players[o.by], 'frost')) f.chill = 2.5;
+    }
+  }
+  shots = shots.filter(o => !o.dead);
+  for (const o of fires) o.t -= dt;
+  fires = fires.filter(o => o.t > 0);
+  if (fires.length) for (const f of foes) if (f.spawn <= 0 && f.burn <= 0) {
+    const o = fires.find(o => dist(o, f) < 18 + f.r);
+    if (o) { f.burn = 0.45; hitFoe(f, 1, 0, 0, players[o.by], true); }
+  }
+  for (const w of worms) {
+    w.t -= dt; w.cd -= dt;
+    const f = foes.filter(f => f.spawn <= 0 && f.hp > 0).reduce((b, f) => !b || dist(w, f) < dist(w, b) ? f : b, null);
+    if (f) {
+      w.a += clamp(angDiff(Math.atan2(f.y - w.y, f.x - w.x), w.a), -7 * dt, 7 * dt);
+      if (dist(w, f) < f.r + 12 && w.cd <= 0) { w.cd = 0.45; hitFoe(f, 1, 0, 0, players[w.by], true); }
+    } else w.a += Math.sin(time * 3 + w.id) * 2 * dt;
+    if (!f || dist(w, f) > f.r) { w.x += Math.cos(w.a) * 190 * dt; w.y += Math.sin(w.a) * 190 * dt; }
+    keepIn(w);
+  }
+  worms = worms.filter(w => w.t > 0);
+}
+function update(dt) {
+  time += dt;
+  const fr = b => Math.pow(b, dt * 60);                    // friction that also works in slow motion
+  updateParts(dt);
+  if (heat > 0 && sword.mode !== 'fly') {
+    if (heatT > 0) heatT -= dt;
+    else if ((heat -= T.chainDrain * dt) <= 0) breakChain();
+  }
+
+  for (const p of players) {
+    const inp = getInput(p, dt);
+    p.inv -= dt; p.dodgeCd -= dt; p.cd -= dt; p.anim -= dt;
+    if (p.down) { p.wasAct = inp.act; continue; }
+    const has = () => sword.mode === 'held' && sword.by === p.i;
+    if (inp.aim != null) p.face = inp.aim;
+    else if (inp.x || inp.y) p.face = Math.atan2(inp.y, inp.x);
+    if (inp.dodge && !p.wasDodge && p.dodgeCd <= 0) {
+      p.dodgeT = T.dodgeTime; p.dodgeCd = T.dodgeCooldown * (1 - 0.25 * L(p, 'dodge')); const da = inp.x || inp.y ? Math.atan2(inp.y, inp.x) : p.face; p.dx = Math.cos(da); p.dy = Math.sin(da);
+      beep(700, 0.06, 'sine', 0.04, -300);
+    }
+    if (p.dodgeT > 0) { p.dodgeT -= dt; p.x += p.dx * T.dodgeSpeed * dt; p.y += p.dy * T.dodgeSpeed * dt; }
+    else { const s = T.playerSpeed * (1 + 0.1 * L(p, 'move')) * (p.hold > holdTime() ? 0.55 : 1); p.x += inp.x * s * dt; p.y += inp.y * s * dt; }
+    p.x += p.kx * dt; p.y += p.ky * dt; p.kx *= fr(0.86); p.ky *= fr(0.86);
+    keepIn(p);
+    if (has()) {
+      if (inp.act && (p.hold > 0 || (!p.wasAct && p.cd <= 0))) p.hold += dt;
+      if (!inp.act && p.hold > 0) { if (p.hold >= holdTime()) throwSword(p); else if (!p.noSwing) swing(p); p.hold = 0; }
+      if (!inp.act) p.noSwing = false;
+    } else {
+      p.hold = 0;
+      const incoming = sword.mode === 'fly' && sword.by !== p.i;
+      if (inp.act && !p.wasAct) {
+        if (incoming) { if (p.tryT < 0) p.tryT = net.role === 'host' && p.i === 1 ? time - 9 : time; }  // a guest judges its own timing   // one catch attempt per throw, so mashing fails
+        else if (p.cd <= 0) shove(p);
+      }
+    }
+    p.wasAct = inp.act; p.wasDodge = inp.dodge;
+
+    // Revive: only an unarmed partner can do it.
+    const q = players[1 - p.i];
+    if (q.down) {
+      if (!has() && dist(p, q) < 46) {
+        q.revive += dt * (1 + L(p, 'medic'));
+        if (q.revive >= T.reviveTime) { q.down = false; q.hp = 2; q.inv = 1.5; say(q.x, q.y - 30, 'BACK UP!', COL[q.i], 18); beep(400, 0.25, 'triangle', 0.09, 500); }
+      } else q.revive = Math.max(0, q.revive - dt * 0.15);  // drains slowly, so a dodge doesn't undo it
+    }
+    if (sword.mode === 'ground' && !p.down && dist(p, sword) < 30) { sword.mode = 'held'; sword.by = p.i; p.cd = 0.1; beep(600, 0.06, 'triangle', 0.06); }
+  }
+
+  // Sword in flight
+  if (sword.mode === 'fly') {
+    sword.spin += dt * 26;
+    const from = players[sword.by], dmg = T.throwDamage + Math.floor(heat / 2) + L(from, 'sharp');
+    if (L(from, 'fire') && (sword.fireD -= Math.hypot(sword.vx, sword.vy) * dt) <= 0) {
+      sword.fireD = 30; const t = 0.8 + 0.7 * L(from, 'fire'); fires.push({ x: sword.x, y: sword.y, t, by: sword.by }); if (fires.length > 90) fires.shift();
+    }
+    for (let s = 0; s < 4 && sword.mode === 'fly'; s++) {
+      sword.x += sword.vx * dt / 4; sword.y += sword.vy * dt / 4;
+      for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && !sword.hit.has(f) && dist(sword, f) < f.r + 15 * bladeSize(from)) {
+        sword.hit.add(f); hitFoe(f, dmg, Math.atan2(sword.vy, sword.vx), 160, from); if (L(from, 'frost')) f.chill = 2.5;
+      }
+      const q = players[1 - sword.by];
+      if (!q.down && dist(sword, q) < catchR(q)) {
+        catchSword(q);
+      } else if (sword.x < WALL + 4 || sword.x > W - WALL - 4 || sword.y < TOP + 4 || sword.y > H - WALL - 4) {
+        if (sword.bounces < L(from, 'bounce') && !q.down) {       // rebound: head for the partner again
+          sword.x = clamp(sword.x, WALL + 6, W - WALL - 6); sword.y = clamp(sword.y, TOP + 6, H - WALL - 6);
+          const b = Math.atan2(q.y - sword.y, q.x - sword.x), v = Math.hypot(sword.vx, sword.vy);
+          sword.vx = Math.cos(b) * v; sword.vy = Math.sin(b) * v; sword.bounces++; sword.tid++; sword.hit = new Set(); q.tryT = -1;
+          ring(sword.x, sword.y, 6, 50, 0.25, '#ffffff', 5); shakeTo(4); beep(240, 0.1, 'square', 0.06, 300);
+          break;
+        }
+        dropSword(clamp(sword.x, WALL + 12, W - WALL - 12), clamp(sword.y, TOP + 12, H - WALL - 12));
+        if (heat) say(sword.x, sword.y - 20, 'CHAIN LOST', '#ff4d5e', 14);
+        breakChain(); shakeTo(5); beep(90, 0.12, 'square', 0.07);
+      }
+    }
+    sword.trail.push({ x: sword.x, y: sword.y }); if (sword.trail.length > 12) sword.trail.shift();
+  }
+
+  // Enemies
+  for (const f of foes) {
+    f.flash -= dt; f.chill -= dt; f.burn -= dt;
+    const spd = f.speed * T.enemySpeed * (f.chill > 0 ? 0.55 : 1);
+    if (f.spawn > 0) { f.spawn -= dt; continue; }
+    f.x += f.kx * dt; f.y += f.ky * dt; f.kx *= fr(0.88); f.ky *= fr(0.88);
+    if (f.stun > 0) { f.stun -= dt; keepIn(f); continue; }
+    const up = players.filter(p => !p.down);
+    if (!up.length) break;
+    const t = up.reduce((b, p) => dist(f, p) < dist(f, b) ? p : b), d = dist(f, t) || 1;
+    const ux = (t.x - f.x) / d, uy = (t.y - f.y) / d;
+    f.cd -= dt;
+    if (f.wind > 0) {
+      f.wind -= dt;
+      if (f.wind <= 0) {
+        if (f.kind === 'skeleton') { f.kx = Math.cos(f.a) * 330; f.ky = Math.sin(f.a) * 330; f.lunge = 0.2; f.cd = 1.1; }
+        else { bolts.push({ id: nextId++, x: f.x, y: f.y, vx: ux * 210, vy: uy * 210, r: 7 }); f.cd = 2.4; beep(330, 0.1, 'sine', 0.05, 200); }
+      }
+    } else if (f.kind === 'skeleton') {
+      if (d < 58 && f.cd <= 0) { f.wind = 0.48; f.a = Math.atan2(uy, ux); }
+      else if (d > 34) { f.x += ux * spd * dt; f.y += uy * spd * dt; }
+    } else {
+      const dir = d < 190 ? -1 : d > 300 ? 1 : 0;
+      f.x += (ux * dir - uy * 0.5) * spd * dt; f.y += (uy * dir + ux * 0.5) * spd * dt;
+      if (f.cd <= 0) f.wind = 0.5;
+    }
+    if (f.lunge > 0) { f.lunge -= dt; for (const p of up) if (dist(f, p) < f.r + p.r + 5 && hurt(p, f.x, f.y)) f.lunge = 0; }
+    for (const o of foes) if (o !== f && o.spawn <= 0) {
+      const dd = dist(f, o), m = f.r + o.r;
+      if (dd < m && dd > 0) { f.x += (f.x - o.x) / dd * (m - dd) * 0.3; f.y += (f.y - o.y) / dd * (m - dd) * 0.3; }
+    }
+    keepIn(f);
+  }
+  updateExtras(dt);
+  foes = foes.filter(f => f.hp > 0);
+  for (const b of bolts) {
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    if (b.x < WALL || b.x > W - WALL || b.y < TOP || b.y > H - WALL) b.dead = true;
+    for (const p of players) if (!b.dead && !p.down && dist(b, p) < b.r + p.r - 2 && hurt(p, b.x, b.y)) b.dead = true;
+  }
+  bolts = bolts.filter(b => !b.dead);
+
+  if (!foes.length && state === 'play') {
+    if (waveT <= 0) {
+      waveT = 2; picked = false; bolts = [];
+      for (const p of players) if (p.down) { p.down = false; p.hp = 2; p.inv = 1.5; } else p.hp = Math.min(maxHp(p), p.hp + 1);
+      say(W / 2, 170, 'ROOM CLEAR  +1 heart', '#8ee58a', 20, 1.4);
+    } else if ((waveT -= dt) <= 0) spawnWave();
+    else if (!picked && waveT < 1) openPick();
+  }
+}
+
+// ---------- Draw ----------
+function circle(x, y, r, c) { g.fillStyle = c; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); }
+function text(s, x, y, size, c = '#fff', align = 'center') {
+  g.font = `bold ${size}px ui-monospace,Menlo,Consolas,monospace`; g.textAlign = align; g.fillStyle = c; g.fillText(s, x, y);
+}
+function drawSword(x, y, a, s = 1) {
+  g.save(); g.translate(x, y); g.rotate(a); g.scale(s, s);
+  g.fillStyle = '#7a4e2b'; g.fillRect(-16, -2.5, 11, 5);
+  g.fillStyle = '#e0b04a'; g.fillRect(-6, -8, 4, 16);
+  g.fillStyle = heat >= 4 ? '#ff8a5c' : heat >= 1 ? '#ffe08a' : '#eaf4ff';
+  g.beginPath(); g.moveTo(-2, -4); g.lineTo(24, -4); g.lineTo(31, 0); g.lineTo(24, 4); g.lineTo(-2, 4); g.fill();
+  g.restore();
+}
+// Chain meter above whoever has the sword, or is about to catch it.
+function drawMeter() {
+  if (sword.mode === 'ground') return;
+  const p = players[sword.mode === 'fly' ? 1 - sword.by : sword.by];
+  if (p.down) return;
+  const n = T.chainMax, sw = 11, gap = 2, w = n * (sw + gap) - gap, x = p.x - w / 2, y = p.y - 42;
+  const fading = heat > 0 && heatT <= 0 && Math.sin(time * 30) > 0;
+  g.fillStyle = '#0d0b12cc'; g.fillRect(x - 3, y - 3, w + 6, 18);
+  for (let i = 0; i < n; i++) {
+    g.fillStyle = '#3a3347'; g.fillRect(x + i * (sw + gap), y, sw, 6);
+    g.fillStyle = fading ? '#ffffff' : heat >= n ? '#ff6b4a' : ['#ffe08a', '#ffd166', '#ffb957', '#ff9f50', '#ff8248'][i % 5];
+    g.fillRect(x + i * (sw + gap), y, sw * clamp(heat - i, 0, 1), 6);
+  }
+  const c = clamp(p.hold / holdTime(), 0, 1);   // throw charge
+  g.fillStyle = '#3a3347'; g.fillRect(x, y + 9, w, 3);
+  g.fillStyle = c >= 1 ? '#ffffff' : COL[p.i]; g.fillRect(x, y + 9, w * c, 3);
+  if (heat >= 1) text('x' + (1 + T.chainSpeed * heat).toFixed(1), x + w + 8, y + 10, 13, '#ffe08a', 'left');
+}
+function draw() {
+  cv.classList.toggle('play', state === 'play' && p1Aim === 'mouse');
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.fillStyle = '#0d0b12'; g.fillRect(0, 0, W, H);
+  if (state === 'title') return drawTitle();
+  const sh = shake * T.shake, z = 1 + fx.zoom;
+  g.save(); g.translate(fx.zx + fx.camX + rand(-sh, sh), fx.zy + fx.camY + rand(-sh, sh)); g.scale(z, z); g.translate(-fx.zx, -fx.zy);
+  g.fillStyle = '#3a3347'; g.fillRect(WALL - 14, TOP - 14, W - 2 * WALL + 28, H - TOP - WALL + 28);
+  for (let y = TOP, r = 0; y < H - WALL; y += 50, r++) for (let x = WALL, c = 0; x < W - WALL; x += 50, c++) {
+    g.fillStyle = (r * 7 + c * 3) % 5 === 0 ? '#211d2b' : (r + c) % 2 ? '#1d1926' : '#1a1722';
+    g.fillRect(x, y, Math.min(49, W - WALL - x), Math.min(49, H - WALL - y));
+  }
+  // Throw preview
+  if (sword.mode === 'held') {
+    const p = players[sword.by], q = players[1 - sword.by], ready = p.hold >= holdTime();
+    g.strokeStyle = ready ? '#ffffffcc' : '#ffffff22'; g.lineWidth = ready ? 3 : 2; g.setLineDash([8, 8]); g.lineDashOffset = -time * 60;
+    g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke(); g.setLineDash([]);
+  }
+  for (const o of fires) {
+    g.globalAlpha = Math.min(1, o.t * 2) * 0.75; const k = 9 + Math.sin(time * 14 + o.x) * 3;
+    circle(o.x, o.y, k + 4, '#ff5a2a'); circle(o.x, o.y - 2, k * 0.55, '#ffd166');
+  }
+  g.globalAlpha = 1;
+  for (const f of foes) {
+    if (f.spawn > 0) { g.strokeStyle = '#ff4d5e88'; g.lineWidth = 2; g.beginPath(); g.arc(f.x, f.y, f.r * (1 + f.spawn), 0, 7); g.stroke(); continue; }
+    circle(f.x, f.y + 6, f.r, '#0006');
+    const jx = f.wind > 0 ? rand(-2, 2) : 0;
+    const c = f.flash > 0 ? '#fff' : f.wind > 0 ? '#ff7a6b' : f.stun > 0 ? '#8d93a8' : f.chill > 0 ? '#8fd0ff' : f.kind === 'spitter' ? '#a066ee' : '#ddd5c0';
+    if (f.kind === 'spitter') { g.fillStyle = c; g.beginPath(); g.moveTo(f.x + jx, f.y - 20); g.lineTo(f.x + 16 + jx, f.y + 13); g.lineTo(f.x - 16 + jx, f.y + 13); g.fill(); }
+    else { circle(f.x + jx, f.y - 2, f.r, c); g.fillStyle = c; g.fillRect(f.x - 7 + jx, f.y + 7, 14, 8); }
+    circle(f.x - 5 + jx, f.y - 1, 3, '#16121d'); circle(f.x + 5 + jx, f.y - 1, 3, '#16121d');
+    if (f.stun > 0.3) text('*', f.x + Math.sin(time * 10) * 8, f.y - 16, 18, '#ffe08a');
+  }
+  for (const w of worms) for (let k = 5; k >= 0; k--) {
+    const wob = Math.sin(time * 16 + k * 1.1 + w.id) * 4;
+    circle(w.x - Math.cos(w.a) * k * 6 - Math.sin(w.a) * wob, w.y - Math.sin(w.a) * k * 6 + Math.cos(w.a) * wob, 8 - k * 0.8, k ? '#e87bb0' : '#ff9ecb');
+  }
+  for (const o of shots) { g.globalAlpha = 0.85; drawSword(o.x, o.y, Math.atan2(o.vy, o.vx), 0.75 * bladeSize(players[o.by])); g.globalAlpha = 1; }
+  for (const b of bolts) { circle(b.x, b.y, b.r + 4, '#b77bff44'); circle(b.x, b.y, b.r, '#d9b0ff'); }
+  if (sword.mode === 'ground') {
+    g.strokeStyle = '#ffe08a'; g.lineWidth = 2; g.beginPath(); g.arc(sword.x, sword.y, 24 + Math.sin(time * 8) * 4, 0, 7); g.stroke();
+    drawSword(sword.x, sword.y, 0.8);
+  }
+  for (const p of players) {
+    circle(p.x, p.y + 6, p.r, '#0006');
+    if (p.down) {
+      g.globalAlpha = 0.55; g.fillStyle = COL[p.i]; g.beginPath(); g.ellipse(p.x, p.y + 4, 19, 10, 0, 0, 7); g.fill(); g.globalAlpha = 1;
+      g.strokeStyle = '#ffffff44'; g.lineWidth = 4; g.beginPath(); g.arc(p.x, p.y, 27, 0, 7); g.stroke();
+      g.strokeStyle = '#8ee58a'; g.beginPath(); g.arc(p.x, p.y, 27, -1.57, -1.57 + 6.283 * p.revive / T.reviveTime); g.stroke();
+      const q = players[1 - p.i];
+      if (sword.mode === 'held' && sword.by === q.i && dist(p, q) < 90) text('throw the sword away to revive', p.x, p.y - 38, 13);
+      continue;
+    }
+    g.globalAlpha = p.inv > 0 && Math.sin(time * 40) > 0 ? 0.35 : p.dodgeT > 0 ? 0.6 : 1;
+    g.save(); g.translate(p.x, p.y); g.rotate(p.sqA); g.scale(1 + p.sq, 1 - p.sq); g.rotate(-p.sqA); g.translate(-p.x, -p.y);
+    circle(p.x, p.y, p.r, p.sq < -0.25 ? '#ffffff' : COL[p.i]);
+    circle(p.x + Math.cos(p.face) * 7 - Math.sin(p.face) * 4, p.y + Math.sin(p.face) * 7 + Math.cos(p.face) * 4, 2.5, '#111');
+    circle(p.x + Math.cos(p.face) * 7 + Math.sin(p.face) * 4, p.y + Math.sin(p.face) * 7 - Math.cos(p.face) * 4, 2.5, '#111');
+    g.restore(); g.globalAlpha = 1;
+    if (p.anim > 0) {
+      const sw = p.animKind === 'swing', R = sw ? T.swingRange * bladeSize(p) : T.shoveRange;
+      g.strokeStyle = sw ? '#ffffffbb' : COL[p.i] + '99'; g.lineWidth = sw ? 12 : 7;
+      g.beginPath(); g.arc(p.x, p.y, R * (sw ? 0.85 : 1 - p.anim * 3), p.face - T.swingArc, p.face + T.swingArc); g.stroke();
+    }
+    if (sword.mode === 'held' && sword.by === p.i) {
+      const a = p.anim > 0 ? p.face + (0.08 - p.anim) * 15 : p.hold > 0 ? p.face + 2.4 : p.face + 0.7;
+      drawSword(p.x + Math.cos(a) * 24, p.y + Math.sin(a) * 24, a, bladeSize(p));
+    }
+  }
+  if (sword.mode === 'fly') {
+    const h = heat / T.chainMax, tr = sword.trail, q = players[1 - sword.by];
+    g.lineCap = 'round';
+    for (let i = 1; i < tr.length; i++) {
+      g.globalAlpha = i / tr.length * 0.7; g.strokeStyle = h > 0.7 ? '#ff8a5c' : COL[sword.by]; g.lineWidth = i * (1.4 + h * 1.4);
+      g.beginPath(); g.moveTo(tr[i - 1].x, tr[i - 1].y); g.lineTo(tr[i].x, tr[i].y); g.stroke();
+    }
+    g.globalAlpha = 1; g.lineCap = 'butt';
+    if (!q.down && q.tryT < 0) {                             // timing ring: tap when it turns white
+      const d = Math.max(0, dist(sword, q) - catchR(q)), now = d / Math.hypot(sword.vx, sword.vy) <= perfectWin(q);
+      g.strokeStyle = now ? '#ffffff' : COL[q.i] + '88'; g.lineWidth = now ? 5 : 2;
+      g.beginPath(); g.arc(q.x, q.y, 22 + Math.min(d * 0.3, 80), 0, 7); g.stroke();
+    }
+    drawSword(sword.x, sword.y, sword.spin, 1.2 * bladeSize(players[sword.by]));
+  }
+  for (const o of fx.rings) {
+    const k = 1 - o.t / o.m, e = 1 - (1 - k) ** 3, R = o.r0 + (o.r1 - o.r0) * e;
+    g.globalAlpha = 1 - k; g.strokeStyle = o.c; g.lineWidth = o.w * (1 - k) + 1; g.beginPath(); g.arc(o.x, o.y, R, 0, 7); g.stroke();
+    g.globalAlpha = (1 - k) * 0.12; circle(o.x, o.y, R, o.c);
+  }
+  g.globalAlpha = 1;
+  for (const o of fx.bolts) {
+    g.strokeStyle = o.t > 0.09 ? '#ffffff' : '#9fdcff'; g.lineWidth = 3; g.beginPath(); g.moveTo(o.x1, o.y1);
+    for (let k = 1; k < 6; k++) g.lineTo(o.x1 + (o.x2 - o.x1) * k / 6 + rand(-12, 12), o.y1 + (o.y2 - o.y1) * k / 6 + rand(-12, 12));
+    g.lineTo(o.x2, o.y2); g.stroke();
+  }
+  drawMeter();
+  for (const p of parts) { g.globalAlpha = p.t / p.m; g.fillStyle = p.c; g.fillRect(p.x - 2.5, p.y - 2.5, 5, 5); }
+  for (const t of texts) { g.globalAlpha = Math.min(1, t.t / t.m * 2); text(t.s, t.x, t.y, t.size, t.c); }
+  g.globalAlpha = 1; g.restore();
+  // Heat-haze warp: redraw a band of the picture slightly enlarged, following the shockwave.
+  if (T.warp && fx.rings.some(o => o.warp)) { sg.setTransform(1, 0, 0, 1, 0, 0); sg.drawImage(cv, 0, 0); }
+  if (T.warp) for (const o of fx.rings) if (o.warp) {
+    const k = 1 - o.t / o.m, R = o.r0 + (o.r1 - o.r0) * (1 - (1 - k) ** 3) * 1.15, m = 1 + 0.09 * (1 - k) * T.warp;
+    g.save(); g.beginPath(); g.arc(o.x, o.y, R + 16, 0, Math.PI * 2); g.closePath();
+    const ri = Math.max(0, R - 16); g.moveTo(o.x + ri, o.y); g.arc(o.x, o.y, ri, 0, Math.PI * 2); g.closePath(); g.clip('evenodd');
+    g.translate(o.x, o.y); g.scale(m, m); g.translate(-o.x, -o.y); g.drawImage(snap, 0, 0); g.restore();
+  }
+  if (fx.flash > 0) { g.fillStyle = `rgba(255,255,255,${fx.flash})`; g.fillRect(0, 0, W, H); }
+
+  for (const p of players) {
+    const x = p.i ? W - WALL : WALL, s = p.i ? -1 : 1;
+    text(net.role ? (p.i === me() ? 'YOU' : 'FRIEND') : p.i ? (bot ? 'BOT' : 'P2') : 'P1', x, 32, 18, COL[p.i], p.i ? 'right' : 'left');
+    for (let h = 0; h < maxHp(p); h++) circle(x + s * ((net.role ? 88 : 52) + h * 20), 26, 7, h < p.hp ? '#ff4d5e' : '#3a3347');
+  }
+  text(`WAVE ${wave}   KILLS ${kills}`, W / 2, 24, 14, '#a79fb8');
+  if (p1Aim === 'mouse' && state === 'play') {
+    g.strokeStyle = COL[me()]; g.lineWidth = 2; g.beginPath(); g.arc(mouse.x, mouse.y, 8, 0, 7); g.stroke(); circle(mouse.x, mouse.y, 2, '#fff');
+  }
+  if (state === 'pick' && pick) drawPick();
+  if (state === 'pause' || state === 'over') {
+    g.fillStyle = '#0d0b12cc'; g.fillRect(0, 0, W, H);
+    text(state === 'pause' ? 'PAUSED' : 'YOU BOTH FELL', W / 2, 250, 42);
+    text(`Wave ${wave}   Kills ${kills}   Longest chain ${bestCombo}`, W / 2, 295, 18, '#ffe08a');
+    text((state === 'pause' ? 'Esc resume    ' : '') + 'R restart    T title', W / 2, 340, 16, '#a79fb8');
+    if (net.role && net.note) text(net.note, W / 2, 385, 16, '#ff9f50');
+    drawOwned(430);
+  }
+}
+function drawOwned(y) {
+  for (const p of players) {
+    const names = Object.entries(p.lv).map(([k, n]) => UP[k].n + (n > 1 ? ' ' + n : ''));
+    for (let i = 0; i < names.length; i += 3) text(names.slice(i, i + 3).join('   '), p.i ? 715 : 245, y + i / 3 * 20, 12, COL[p.i]);
+  }
+}
+// The hero's face, used as the cursor on the upgrade screen. It looks at the card, and grins once locked in.
+function drawHead(p, x, y, happy) {
+  const dir = p.i ? -1 : 1, yy = y + (happy ? -Math.abs(Math.sin(pick.t * 9)) * 6 : Math.sin(pick.t * 5) * 2);
+  circle(x, y + 22, 13, '#0005'); circle(x, yy, 20, COL[p.i]);
+  for (const k of [-1, 1]) {
+    if (happy) { g.strokeStyle = '#111'; g.lineWidth = 3; g.beginPath(); g.arc(x + dir * 5 + k * 6, yy - 1, 3.5, Math.PI, 0); g.stroke(); }
+    else circle(x + dir * 6 + k * 6, yy - 3, 3.2, '#111');
+  }
+  if (happy) { g.strokeStyle = '#111'; g.lineWidth = 2.5; g.beginPath(); g.arc(x + dir * 5, yy + 4, 5, 0.2, Math.PI - 0.2); g.stroke(); }
+}
+function drawPick() {
+  g.fillStyle = '#0d0b12e6'; g.fillRect(0, 0, W, H);
+  text('CHOOSE AN UPGRADE', W / 2, 92, 32);
+  for (const p of players) {
+    const i = p.i, name = net.role ? (i === me() ? 'YOU' : 'FRIEND') : i ? (bot ? 'BOT' : 'PLAYER 2') : 'PLAYER 1', mid = cardRect(i, 0).x + 190;
+    text(name + (pick.lock[i] ? ' - READY' : ''), mid, 142, 18, COL[i]);
+    pick.offers[i].forEach((id, k) => {
+      const c = cardRect(i, k), u = UP[id], lv = L(p, id), on = pick.sel[i] === k, dim = pick.lock[i] && !on;
+      g.globalAlpha = dim ? 0.35 : 1;
+      g.fillStyle = on ? '#3b3350' : '#211c2b'; g.fillRect(c.x, c.y, c.w, c.h);
+      g.fillStyle = GCOL[u.g]; g.fillRect(c.x, c.y, 6, c.h);
+      text(u.n, c.x + 22, c.y + 36, 20, GCOL[u.g], 'left');
+      text({ sword: 'Sword', passive: 'Passive', stat: 'Stat' }[u.g], c.x + c.w - 14, c.y + 34, 13, '#a79fb8', 'right');
+      text(u.d(lv + 1), c.x + 22, c.y + 65, 13, '#e6e1ee', 'left');
+      for (let n = 0; n < u.max; n++) circle(c.x + 27 + n * 15, c.y + 87, 4, n < lv ? GCOL[u.g] : n === lv ? '#fff' : '#4a4259');
+      g.globalAlpha = 1;
+      if (on) drawHead(p, i ? c.x + c.w + 34 : c.x - 34, c.y + c.h / 2, pick.lock[i]);
+    });
+  }
+  text(pick.lock[0] !== pick.lock[1] ? 'Waiting for the other player' : 'Up / down to choose, action to lock in. Or click a card.', W / 2, 560, 14, '#a79fb8');
+}
+function drawTitle() {
+  drawSword(W / 2 - 25, 95, -0.12, 3);
+  text('ONE SWORD', W / 2, 200, 58);
+  text('Two heroes. One sword. Throw it through everything.', W / 2, 238, 17, '#a79fb8');
+  text('PLAYER 1', 270, 300, 18, COL[0]); text('PLAYER 2', 690, 300, 18, COL[1]);
+  [['WASD', 'Arrows / left stick', 'move'], ['Mouse', 'Facing / right stick', 'aim'], ['Left click or Space', 'Enter / A', 'action'], ['Right click or Shift', 'Right Shift / B', 'dodge']].forEach((r, i) => {
+    text(r[0], 270, 330 + i * 26, 16); text(r[1], 690, 330 + i * 26, 16); text(r[2], W / 2, 330 + i * 26, 14, '#a79fb8');
+  });
+  text('With sword: TAP to swing, HOLD and release to throw to your partner', W / 2, 446, 15, '#ffe08a');
+  text('Without it: TAP to shove.  TAP as the sword arrives to volley it back', W / 2, 470, 15, '#ffe08a');
+  text('One gamepad controls player 2. Two gamepads: one each. Online, everyone uses the player 1 controls.', W / 2, 570, 13, '#a79fb8');
+}
+
+// ---------- Online play ----------
+// Direct browser-to-browser (WebRTC). The host runs the game. The guest sends inputs and draws the
+// host's snapshots a few frames late, moves itself right away, and judges its own perfect catches.
+// PeerJS's public broker introduces the two browsers; it does not carry the game.
+const PEER_SRC = 'https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js';
+const PEER_SRI = 'sha384-x0YgkOr/3UOZP2CRDxGW9e0Q+2Qjyr3uJrm4xU32Y7ZCNAo7Cc7bjhrZMi/dwczu';
+const NET_V = 2, INTERP_MS = 40;
+const net = { role: null, open: false, note: '', peer: null, conn: null, ev: [], seq: 0, inSeq: 0, input: null, actQ: false, dodgeQ: false, snaps: [], off: null, seen: 0, tries: 0, was: false, px: 0, py: 0, pw: false };
+const me = () => net.role === 'guest' ? 1 : 0;
+const el = id => document.getElementById(id), lobby = el('lobby');
+
+// Effects the host triggers are recorded and replayed on the guest.
+const FX = { beep, noise, ring, kick, punch, burst, say, dust, shakeTo, flash, bolt, rumble };
+const rec = n => (...a) => { if (net.role === 'host' && net.open && net.ev.length < 400) net.ev.push([n, a]); FX[n](...a); };
+beep = rec('beep'); noise = rec('noise'); ring = rec('ring'); kick = rec('kick'); punch = rec('punch'); burst = rec('burst');
+say = rec('say'); dust = rec('dust'); shakeTo = rec('shakeTo'); flash = rec('flash'); bolt = rec('bolt'); rumble = rec('rumble');
+
+function showMenu(on = true) { el('menu').hidden = !on; if (!on) lobby.hidden = true; }
+function menuGo(m) { if (m === 'online') hostGame(); else start(m === 'bot'); }
+function showLobby(title, body, link = '', main = '', act = null) {
+  el('menu').hidden = true; lobby.hidden = false; el('lobbyTitle').textContent = title; el('lobbyText').textContent = body;
+  el('link').hidden = !link; el('link').value = link;
+  el('lobbyMain').hidden = !main; el('lobbyMain').textContent = main; el('lobbyMain').onclick = act;
+}
+for (const b of document.querySelectorAll('[data-go]')) b.onclick = () => { b.blur(); menuGo(b.dataset.go); };
+el('lobbyBack').onclick = () => { if (location.hash) history.replaceState(null, '', location.pathname + location.search); leave(); };
+el('link').onclick = () => el('link').select();
+
+function loadPeer() {
+  if (window.Peer) return Promise.resolve();
+  return new Promise((ok, no) => {
+    const s = document.createElement('script');
+    s.src = PEER_SRC; s.integrity = PEER_SRI; s.crossOrigin = 'anonymous';
+    s.onload = ok; s.onerror = () => { s.remove(); no(new Error('load')); }; document.head.append(s);
+  });
+}
+const NET_ERR = {
+  load: 'Could not load the online library. Check your connection.', 'peer-unavailable': 'That game is no longer open. Ask your friend for a new link.',
+  'browser-incompatible': 'This browser does not support direct connections.', network: 'Could not reach the matchmaking server.',
+};
+function netFail(e, retry) {
+  if (net.open) return;                                    // the game link is fine without the broker
+  const msg = NET_ERR[e?.type || e?.message] || 'Could not connect. A strict firewall or network can block direct play.';
+  netClose(); state = 'title'; showLobby('No connection', msg, '', 'Try again', retry);
+}
+async function openPeer(id, retry) {
+  const run = net.run = {};                                // lets Back cancel a connection in progress
+  try { await loadPeer(); } catch (e) { if (net.run === run) netFail(e, retry); return null; }
+  if (net.run !== run) return null;
+  const peer = net.peer = id ? new Peer(id) : new Peer();
+  peer.on('error', e => { if (net.peer === peer) netFail(e, retry); });
+  peer.on('disconnected', () => { if (net.peer === peer && !peer.destroyed) setTimeout(() => { if (net.peer === peer && peer.disconnected && !peer.destroyed) peer.reconnect(); }, 1500); });
+  return peer;
+}
+async function hostGame() {
+  netClose(); showLobby('Play online', 'Setting up your game...');
+  const code = 'onesword-' + [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, '0')).join('');
+  const peer = await openPeer(code, hostGame);
+  if (!peer) return;
+  peer.on('open', () => {
+    if (net.peer !== peer || net.role) return;
+    const local = !/^https?:$/.test(location.protocol) || /^(localhost|127\.|\[::1\])/.test(location.hostname);
+    const link = location.href.split('#')[0] + '#join=' + code;
+    showLobby('Invite a friend', local ? 'Waiting for your friend. This copy runs on your computer, so the link only works here until the game is put online.' : 'Send this link to your friend. The game starts when they join. Keep this tab open.', link, 'Copy link', async () => {
+      try { await navigator.clipboard.writeText(link); el('lobbyMain').textContent = 'Copied'; } catch { el('link').select(); }
+    });
+  });
+  peer.on('connection', c => {
+    if (net.conn && net.open) { c.on('open', () => { c.send(JSON.stringify({ k: 'full' })); setTimeout(() => c.close(), 500); }); return; }
+    wire(c, () => {
+      const resume = net.role === 'host';                  // same friend coming back mid-game
+      net.role = 'host'; net.input = null; net.inSeq = 0; net.ev = []; net.note = '';
+      if (resume) { lobby.hidden = true; if (state === 'pause') state = pick ? 'pick' : 'play'; } else start(false);
+    });
+  });
+}
+async function joinGame() {
+  const code = (location.hash.match(/^#join=(onesword-[0-9a-f]{16})$/) || [])[1];
+  if (!code) return;
+  netClose(); wakeAudio(); showLobby('Joining', 'Connecting to your friend...');
+  const peer = await openPeer(null, joinGame);
+  if (!peer) return;
+  peer.on('open', () => {
+    if (net.peer !== peer || net.conn) return;
+    const c = peer.connect(code, { reliable: false, serialization: 'raw' });
+    const timer = setTimeout(() => { if (!net.open && net.peer === peer) netFail(null, joinGame); }, 20000);
+    wire(c, () => { clearTimeout(timer); net.role = 'guest'; net.snaps = []; net.off = null; start(false); net.px = players[1].x; net.py = players[1].y; });
+  });
+}
+function wire(c, opened) {
+  net.conn = c;
+  c.on('open', () => { if (net.conn !== c) return; net.open = true; net.seen = performance.now(); opened(); netSend({ k: 'hi', v: NET_V }); });
+  c.on('data', d => { if (net.conn === c) receive(d); });
+  c.on('close', () => { if (net.conn === c) netLost(); });
+  c.on('error', () => { if (net.conn === c) netLost(); });
+}
+function netLost() {
+  if (!net.open) return;
+  const c = net.conn; net.open = false; net.conn = null; c?.close();
+  if (net.role === 'host') { net.note = 'Your friend disconnected. They can rejoin with the same link.'; if (state !== 'over') state = 'pause'; }
+  else { netClose(); state = 'title'; showLobby('Disconnected', 'The connection to your friend was lost.', '', 'Rejoin', joinGame); }
+}
+function netClose() {
+  const { peer, conn } = net;
+  Object.assign(net, { role: null, open: false, note: '', peer: null, conn: null, run: null, ev: [], snaps: [] });
+  conn?.close(); peer?.destroy();
+}
+const round = (k, v) => typeof v === 'number' ? Math.round(v * 1000) / 1000 : v;
+function netSend(o) { try { if (net.open) net.conn.send(JSON.stringify(o, round)); } catch {} }
+
+const PF = ['x', 'y', 'hp', 'face', 'inv', 'dodgeT', 'hold', 'anim', 'animKind', 'down', 'revive', 'sq', 'sqA', 'tryT', 'lv'];
+const SF = ['mode', 'by', 'x', 'y', 'vx', 'vy', 'spin', 'tid'];
+const LISTS = {
+  foes: ['id', 'kind', 'x', 'y', 'r', 'spawn', 'wind', 'flash', 'stun', 'chill'], bolts: ['id', 'x', 'y', 'r'],
+  shots: ['id', 'x', 'y', 'vx', 'vy', 'by'], worms: ['id', 'x', 'y', 'a'], fires: ['x', 'y', 't'],
+};
+const pack = (o, f) => f.map(k => o[k]);
+const unpack = (a, f) => Object.fromEntries(f.map((k, i) => [k, a[i]]));
+function sendSnapshot() {
+  if (!net.open || (net.conn.dataChannel?.bufferedAmount || 0) > 150000) return;
+  const lists = { foes, bolts, shots, worms, fires };
+  netSend({ k: 's', t: performance.now(), p: players.map(p => pack(p, PF)), w: pack(sword, SF),
+    l: Object.fromEntries(Object.keys(LISTS).map(n => [n, lists[n].map(o => pack(o, LISTS[n]))])),
+    g: [state, wave, kills, combo, bestCombo, heat, heatT, time], c: pick, e: net.ev });
+  net.ev = [];
+}
+function receive(d) {
+  let m; try { m = JSON.parse(d); } catch { return; }
+  net.seen = performance.now();
+  if (m.k === 'hi') { if (m.v !== NET_V) { const g2 = net.role === 'guest'; leave(); showLobby('Different versions', g2 ? 'Refresh the page and join again.' : 'You and your friend have different versions of the game. Both refresh the page.'); } }
+  else if (m.k === 'full') { leave(); showLobby('Game is full', 'Two players are already in this game.'); }
+  else if (net.role === 'host') {
+    if (m.k === 'cmd') command(String(m.c));
+    else if (m.k === 'i') receiveInput(m);
+  } else if (net.role === 'guest' && m.k === 's') {
+    const o = performance.now() - m.t;                     // clock offset: fastest recent delivery
+    net.off = net.off === null ? o : Math.min(net.off + 0.05, o);
+    net.snaps.push(m); net.snaps.sort((a, b) => a.t - b.t);
+  }
+}
+function receiveInput(m) {
+  if (m.a) net.actQ = true;                                // never lose a quick tap
+  if (m.d) net.dodgeQ = true;
+  if (m.h >= 0) net.hover = m.h | 0;
+  const p = players[1];
+  if (m.f && !p.down) {                                    // the guest tried to catch throw number |f|
+    if (m.f < 0) p.noSwing = true;
+    else if (sword.mode === 'fly' && sword.tid === m.f) p.pf = m.f;
+    else if (sword.mode === 'held' && sword.by === 1 && p.caughtTid === m.f && time - p.caughtT < 0.5) perfectCatch(p);
+  }
+  if (m.n <= net.inSeq) return;
+  net.inSeq = m.n;
+  const n = v => Number.isFinite(v) ? clamp(v, -1, 1) : 0;
+  net.input = { x: n(m.x), y: n(m.y), act: !!m.a, dodge: !!m.d, aim: Number.isFinite(m.o) ? m.o : null };
+}
+function netInput() {
+  const i = net.input || { x: 0, y: 0, act: false, dodge: false, aim: null }, l = Math.max(1, Math.hypot(i.x, i.y));
+  const out = { ...i, x: i.x / l, y: i.y / l, act: i.act || net.actQ, dodge: i.dodge || net.dodgeQ, hover: net.hover ?? -1 };
+  net.actQ = net.dodgeQ = false; net.hover = -1;
+  return out;
+}
+function guestTick(dt) {
+  // Take every snapshot that is due, replay its effects, then blend toward the next one.
+  const at = performance.now() - (net.off ?? 0) - INTERP_MS;
+  while (net.snaps.length && net.snaps[0].t <= at) {
+    net.cur = net.snaps.shift();
+    for (const [n, a] of net.cur.e) try { if (Object.hasOwn(FX, n)) FX[n](...a); } catch {}
+  }
+  const A = net.cur, B = net.snaps[0];
+  const mine = readInput(0); queued.clear();
+  if (A) {
+    const k = B ? clamp((at - A.t) / (B.t - A.t || 1), 0, 1) : 0, mix = (a, b) => a + (b - a) * k;
+    const blend = (o, n) => { if (n && Math.hypot(n.x - o.x, n.y - o.y) < 120) { o.x = mix(o.x, n.x); o.y = mix(o.y, n.y); } return o; };
+    const prevTid = sword.tid, myTry = players[1].tryT, trail = sword.trail;
+    A.p.forEach((a, i) => Object.assign(players[i], blend(unpack(a, PF), B && unpack(B.p[i], PF))));
+    const w = unpack(A.w, SF), w2 = B && unpack(B.w, SF);
+    Object.assign(sword, w2 && w2.mode === w.mode && w2.tid === w.tid ? blend(w, w2) : w);
+    sword.trail = sword.mode === 'fly' ? [...trail, { x: sword.x, y: sword.y }].slice(-12) : [];
+    const read = n => { const next = B && new Map(B.l[n].map(b => [b[0], b])); return A.l[n].map(a => blend(unpack(a, LISTS[n]), n !== 'fires' && next?.has(a[0]) ? unpack(next.get(a[0]), LISTS[n]) : null)); };
+    foes = read('foes'); bolts = read('bolts'); shots = read('shots'); worms = read('worms'); fires = read('fires');
+    [state, wave, kills, combo, bestCombo, heat, heatT, time] = A.g; pick = A.c;
+    // My own hero answers at once and drifts back to where the host says it is.
+    const p = players[1], sx = p.x, sy = p.y, err = Math.hypot(sx - net.px, sy - net.py);
+    if (state !== 'play' || p.down || err > 110) { net.px = sx; net.py = sy; }
+    else {
+      const v = p.dodgeT > 0 ? 0 : T.playerSpeed * (1 + 0.1 * L(p, 'move')) * (p.hold > holdTime() ? 0.55 : 1), pull = 1 - Math.exp(-dt * (p.dodgeT > 0 ? 25 : 7));
+      const o = { x: net.px + mine.x * v * dt, y: net.py + mine.y * v * dt, r: p.r }; keepIn(o);
+      net.px = o.x + (sx - o.x) * pull; net.py = o.y + (sy - o.y) * pull;
+    }
+    p.x = net.px; p.y = net.py;
+    if (mine.aim != null) p.face = mine.aim; else if (mine.x || mine.y) p.face = Math.atan2(mine.y, mine.x);
+    p.tryT = sword.tid === prevTid ? myTry : -1;
+  }
+  let f = 0;
+  const p = players[1];
+  if (mine.act && !net.pw && state === 'play' && sword.mode === 'fly' && sword.by === 0 && p.tryT < 0) {
+    p.tryT = 1;
+    f = Math.max(0, dist(sword, p) - catchR(p)) / Math.hypot(sword.vx, sword.vy) <= perfectWin(p) ? sword.tid : -sword.tid;
+  }
+  net.pw = mine.act;
+  netSend({ k: 'i', n: ++net.seq, x: mine.x, y: mine.y, a: +mine.act, d: +mine.dodge, o: mine.aim, h: mine.hover, f });
+  updateFx(dt); updateParts(dt);
+}
+setInterval(() => netSend({ k: 'p' }), 1000);               // keeps the link alive while a tab is in the background
+function netWatch() {
+  if (net.open && performance.now() - net.seen > 10000 && !document.hidden) netLost();
+}
+
+// ---------- Loop ----------
+const STEP = 1 / 60;
+// One real-time step: freeze frames first, then the game at normal or slowed speed.
+function tick() {
+  updateFx(STEP);
+  if (stop > 0) { stop -= STEP; return; }
+  let s = fx.slowT > 0 ? fx.slowS : 1;
+  if (T.slowmo && sword.mode === 'fly') {
+    const q = players[1 - sword.by];
+    if (!q.down && dist(sword, q) < T.approachDist + catchR(q)) s = Math.min(s, T.approachSlow);
+  }
+  update(STEP * s); queued.clear();
+}
+let last = performance.now(), acc = 0;
+function frame(now) {
+  acc = Math.min(acc + (now - last) / 1000, 0.1); last = now;
+  if (net.role) netWatch();
+  let ticked = false;
+  while (acc >= STEP) {
+    acc -= STEP; ticked = true;
+    if (net.role === 'guest') guestTick(STEP);
+    else if (state === 'play') tick();
+    else if (state === 'pick') { updateFx(STEP); updateParts(STEP); pickTick(STEP); }
+  }
+  if (state !== 'play' && state !== 'pick') queued.clear();
+  if (net.role === 'host' && ticked) sendSnapshot();
+  draw(); requestAnimationFrame(frame);
+}
+if (/^#join=onesword-[0-9a-f]{16}$/.test(location.hash)) showLobby('You are invited', 'A friend wants to play One Sword with you.', '', 'Join game', joinGame);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
