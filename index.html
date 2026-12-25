@@ -48,7 +48,9 @@ const T = {
   blastRadius: 72, blastForce: 340,          // shockwave when you catch
   // Feel. Set any of these to 0 to switch it off.
   shake: 1, kick: 1, zoom: 1, warp: 1, flash: 1, slowmo: 1,
-  approachDist: 85, approachSlow: 0.55,      // time slows as the sword reaches the catcher
+  hitFreeze: 0.03,                           // one freeze per throw, and at most one every 0.3s otherwise
+  tetherRange: 430,
+  approachDist: 85, approachSlow: 0.75,      // time slows as the sword reaches the catcher
   chainSpeed: 0.2, chainCharge: 0.12,        // per level: faster flight, shorter hold
 };
 if (matchMedia('(prefers-reduced-motion: reduce)').matches) Object.assign(T, { shake: 0.2, kick: 0.2, zoom: 0, warp: 0, flash: 0 });
@@ -67,17 +69,39 @@ const angDiff = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
 // Every upgrade belongs to one player. Sword upgrades work while that player throws, swings or catches.
 const UP = {
   triple: { g: 'sword', n: 'Triplet', max: 2, d: l => `Your throws launch ${1 + 2 * l} swords in a fan` },
-  bounce: { g: 'sword', n: 'Rebound', max: 2, d: l => `Your missed throws bounce to your partner ${l > 1 ? 'twice' : 'once'}` },
+  bounce: { g: 'sword', n: 'Rebound', max: 2, d: l => `Missed throws bounce to your partner ${l > 1 ? 'twice' : 'once'}` },
   fire: { g: 'sword', n: 'Ember Trail', max: 3, d: l => `Your throws leave fire for ${(0.8 + 0.7 * l).toFixed(1)}s` },
   big: { g: 'sword', n: 'Giant Blade', max: 3, d: l => `+${30 * l}% sword size in your hands` },
   sharp: { g: 'sword', n: 'Whetstone', max: 3, d: l => `+${l} damage on your throws` },
   shock: { g: 'sword', n: 'Shockwave', max: 2, d: l => `Your catch blasts are wider, deal ${l} damage` },
   frost: { g: 'sword', n: 'Frostbite', max: 1, d: () => 'Your sword hits slow enemies by 45%' },
+  vortex: { g: 'sword', n: 'Undertow', max: 2, d: l => `Your throws drag in ${l > 1 ? 'far more' : 'nearby'} enemies` },
+  storm: { g: 'sword', n: 'Stormblade', max: 2, d: l => `Your throw hits arc to ${l} more ${l > 1 ? 'enemies' : 'enemy'}` },
+  keg: { g: 'sword', n: 'Powder Keg', max: 2, d: l => `Throw kills explode for ${2 * l} damage` },
+  crit: { g: 'sword', n: 'Lucky Edge', max: 3, d: l => `${12 * l}% chance to deal triple damage` },
+  whirl: { g: 'sword', n: 'Whirlwind', max: 1, d: () => 'Your swings hit all the way around you' },
+  beam: { g: 'sword', n: 'Sword Beam', max: 2, d: l => `Swings fire a piercing wave for ${l} damage` },
+  exec: { g: 'sword', n: 'Executioner', max: 1, d: () => 'Double damage to enemies under half health' },
+  venom: { g: 'sword', n: 'Venom', max: 2, d: l => `Your sword hits poison for ${3 * l} damage` },
   worms: { g: 'passive', n: 'Worm Friends', max: 3, d: l => `${15 * l}% chance to summon a worm on kill` },
   zap: { g: 'passive', n: 'Live Wire', max: 3, d: l => `Your perfect catches zap ${1 + 2 * l} enemies` },
   thorns: { g: 'passive', n: 'Thorns', max: 2, d: l => `When hit, blast nearby enemies for ${2 * l}` },
   vamp: { g: 'passive', n: 'Bloodthirst', max: 2, d: l => `${5 * l}% chance to heal on kill` },
   bash: { g: 'passive', n: 'Shoulder Bash', max: 2, d: l => `Your shoves deal ${l} damage` },
+  orbit: { g: 'passive', n: 'Orbit Blades', max: 3, d: l => `${l} small ${l > 1 ? 'blades circle' : 'blade circles'} you, sword or not` },
+  bomb: { g: 'passive', n: 'Parting Gift', max: 3, d: l => `Dodging drops a bomb for ${2 * l} damage` },
+  slip: { g: 'passive', n: 'Razor Dodge', max: 2, d: l => `Dodge through enemies for ${2 * l} damage` },
+  shield: { g: 'passive', n: 'Guardian', max: 3, d: l => `Block one hit every ${[22, 16, 12][l - 1]} seconds` },
+  wind: { g: 'passive', n: 'Second Wind', max: 1, d: () => 'Survive a deadly hit once per wave' },
+  pet: { g: 'passive', n: 'Loyal Worm', max: 2, d: l => `${l > 1 ? 'Two big worms stay' : 'A big worm stays'} by your side` },
+  magnet: { g: 'passive', n: 'Sword Call', max: 1, d: () => 'A dropped sword slides back to you' },
+  deflect: { g: 'passive', n: 'Deflect', max: 1, d: () => 'Swings and shoves knock shots back' },
+  rage: { g: 'passive', n: 'Last Stand', max: 2, d: l => `+${2 * l} sword damage at 2 hearts or less` },
+  sweet: { g: 'passive', n: 'Sweet Catch', max: 2, d: l => `Every ${l > 1 ? 5 : 8} perfect catches heal a heart` },
+  hot: { g: 'stat', n: 'Head Start', max: 2, d: l => `Start each wave with ${l} chain ${l > 1 ? 'segments' : 'segment'}` },
+  push: { g: 'stat', n: 'Big Push', max: 2, d: l => `+${30 * l}% shove reach and stun time` },
+  skin: { g: 'stat', n: 'Thick Skin', max: 2, d: l => `Safe for ${(0.5 * l).toFixed(1)}s longer after a hit` },
+  quick: { g: 'stat', n: 'Quick Draw', max: 2, d: l => `Your throws charge ${25 * l}% faster` },
   move: { g: 'stat', n: 'Quick Feet', max: 4, d: l => `+${10 * l}% move speed` },
   reach: { g: 'stat', n: 'Long Arms', max: 3, d: l => `+${25 * l}% catch range` },
   timing: { g: 'stat', n: 'Steady Hands', max: 2, d: l => `+${30 * l}% perfect catch window` },
@@ -86,38 +110,103 @@ const UP = {
   dodge: { g: 'stat', n: 'Light Step', max: 2, d: l => `Dodge recovers ${25 * l}% faster` },
   medic: { g: 'stat', n: 'Medic', max: 1, d: () => 'Revive your partner twice as fast' },
 };
-const GCOL = { sword: '#ffe08a', passive: '#c79bff', stat: '#8ee58a' };
-let pick = null, picked = true, shots = [], fires = [], worms = [], nextId = 1;
+// Specials rewrite how you play. Offered after waves 3 and 8. Team cards need both players to pick them.
+Object.assign(UP, {
+  tether: { g: 'team', n: 'Tether', max: 1, d: () => 'No more sword. A laser links you two.\nBoth hold action to overcharge it.' },
+  ball: { g: 'team', n: 'Wrecking Ball', max: 1, d: () => 'No more sword. You swing a spiked ball\non a chain. Hold action to yank it.' },
+  potato: { g: 'team', n: 'Hot Potato', max: 1, d: () => 'Every catch explodes. Hold the sword for\n4 seconds and it blows up on you.' },
+  swap: { g: 'team', n: 'Switcheroo', max: 1, d: () => 'Every catch swaps your places and\nblasts enemies at both spots.' },
+  ninja: { g: 'solo', n: 'Ninja', max: 1, d: () => 'Hold action to throw shuriken. You cannot\ncatch: your partner\'s sword boomerangs.' },
+  grave: { g: 'solo', n: 'Gravekeeper', max: 1, d: () => 'Your kills rise as skeletons that fight\nfor you. You lose 2 max hearts.' },
+  bomber: { g: 'solo', n: 'Bombardier', max: 1, d: () => 'Without the sword, action lobs bombs\ninstead of shoving.' },
+});
+const NINJA_TEXT = {                                       // the same upgrades, as they work for a ninja
+  triple: l => `Throw ${1 + l} shuriken at once`, bounce: l => `Shuriken ricochet to ${2 * l} more enemies`, quick: l => `Throw shuriken ${[25, 65][l - 1]}% faster`,
+  sharp: l => `+${(0.4 * l).toFixed(1)} shuriken damage`, big: l => `+${30 * l}% shuriken size`,
+};
+const TEAM = ['tether', 'ball', 'potato', 'swap'], SOLO = ['ninja', 'grave', 'bomber'];
+const form = id => L(players[0], id) > 0;                  // is this team special active?
+const noSword = () => form('tether') || form('ball') || players.every(p => L(p, 'ninja'));
+// Who should catch the sword right now, and can they yet? A boomerang comes back to its thrower.
+const catcher = () => players[sword.boom ? sword.by : 1 - sword.by];
+const incoming = p => sword.mode === 'fly' && catcher() === p && (!sword.boom || sword.back);
+// Would this upgrade do anything for p, given the specials in play?
+function useful(p, k) {
+  const q = players[1 - p.i], ninja = L(p, 'ninja'), none = noSword();
+  const catches = ['shock', 'zap', 'sweet', 'reach', 'timing', 'magnet'];
+  if (ninja && [...catches, 'fire', 'vortex', 'whirl', 'beam', 'push', 'bash', 'deflect'].includes(k)) return false;
+  if (!ninja && none && [...catches, 'bounce', 'fire', 'vortex', 'quick', 'whirl', 'beam', 'triple'].includes(k)) return false;
+  if (L(p, 'bomber') && (k === 'push' || k === 'bash' || (none && k === 'deflect'))) return false;
+  if (L(q, 'ninja') && !ninja && k === 'bounce') return false;
+  if (none && !form('tether') && !form('ball') && (k === 'hot' || k === 'keep')) return false;
+  return true;
+}
+const GCOL = { team: '#ff8a5c', solo: '#7fd1ff', sword: '#ffe08a', passive: '#c79bff', stat: '#8ee58a' };
+let pick = null, picked = true, shots = [], fires = [], bombs = [], balls = [], worms = [], nextId = 1;
 const L = (p, id) => p.lv[id] || 0;
 const catchR = p => T.catchRadius * (1 + 0.25 * L(p, 'reach'));
 const perfectWin = p => T.perfectWindow * (1 + 0.3 * L(p, 'timing'));
-const maxHp = p => T.playerHP + L(p, 'hp');
+const maxHp = p => T.playerHP + L(p, 'hp') - 2 * L(p, 'grave');
 const bladeSize = p => 1 + 0.3 * L(p, 'big');
 
 // Three different cards: one sword upgrade, one personal upgrade, one of either.
 function offer(p) {
-  const pool = Object.keys(UP).filter(k => L(p, k) < UP[k].max), out = [];
+  const pool = Object.keys(UP).filter(k => !['team', 'solo'].includes(UP[k].g) && L(p, k) < UP[k].max && useful(p, k)), out = [];
   for (const want of [k => UP[k].g === 'sword', k => UP[k].g !== 'sword', () => true, () => true, () => true]) {
     const from = pool.filter(k => !out.includes(k) && want(k));
     if (from.length && out.length < 3) out.push(from[Math.floor(Math.random() * from.length)]);
   }
   return out;
 }
+const shuffle = a => a.map(v => [Math.random(), v]).sort((x, y) => x[0] - y[0]).map(x => x[1]);
+function offerSpecial() {
+  const anyNinja = players.some(p => L(p, 'ninja')), hasTeam = TEAM.some(form);
+  const team = hasTeam ? [] : shuffle(TEAM.filter(k => !anyNinja || k === 'tether' || k === 'ball')).slice(0, 1);
+  return players.map(p => {
+    const solo = SOLO.some(k => L(p, k)) ? [] : shuffle(SOLO.filter(k => k !== 'ninja' || !(form('potato') || form('swap'))));
+    return [...team, ...solo, ...offer(p)].slice(0, 3);    // team card first, so it lines up in both columns
+  });
+}
+// After a special, upgrades that no longer do anything are traded for ones that do.
+function retrain() {
+  for (const p of players) {
+    p.hp = Math.min(p.hp, maxHp(p));
+    let n = 0;
+    for (const k of Object.keys(p.lv)) if (UP[k].g !== 'team' && UP[k].g !== 'solo' && !useful(p, k)) {
+      n += p.lv[k]; delete p.lv[k];
+    }
+    for (let i = 0; i < n; i++) { const o = offer(p); if (o.length) p.lv[o[0]] = L(p, o[0]) + 1; }
+    if (n) say(p.x, p.y + 40, 'old upgrades swapped', '#a79fb8', 13, 1.8);
+  }
+  const ninja = players.filter(p => L(p, 'ninja'));
+  if (noSword()) Object.assign(sword, { mode: 'none', trail: [] });
+  else if (ninja.length) Object.assign(sword, { mode: 'held', by: 1 - ninja[0].i, trail: [], boom: false });
+  if (form('ball') && !balls.length) balls = [{ id: nextId++, x: (players[0].x + players[1].x) / 2, y: (players[0].y + players[1].y) / 2, vx: 0, vy: 0 }];
+}
 function openPick() {
   picked = true;
-  const offers = players.map(offer);
+  const special = wave === 3 || wave === 8, offers = special ? offerSpecial() : players.map(offer);
   if (offers.some(o => !o.length)) return;
-  pick = { offers, sel: [0, 0], lock: [false, false], t: 0 };
+  pick = { special, offers, sel: [0, 0], lock: [false, false], t: 0 };
   for (const p of players) { p.wasAct = true; p.navY = 0; p.hold = 0; }
   state = 'pick'; beep(523, 0.12, 'triangle', 0.08); beep(784, 0.25, 'triangle', 0.06);
 }
 const cardRect = (i, k) => ({ x: i ? 495 : 85, y: 165 + k * 122, w: 380, h: 106 });   // one column per player
+// Ready, but only one of you chose a team card.
+function pickClash() {
+  const a = pick.offers[0][pick.sel[0]], b = pick.offers[1][pick.sel[1]];
+  return pick.lock[0] && pick.lock[1] && a !== b && (UP[a].g === 'team' || UP[b].g === 'team');
+}
 function pickTick(dt) {
   pick.t += dt;
   for (const p of players) {
     const i = p.i, n = pick.offers[i].length;
     if (bot && i === 1) {
-      if (!pick.lock[1] && pick.t > 0.8) { pick.sel[1] = Math.floor(Math.random() * n); pick.lock[1] = true; }
+      const lead = pick.special && pick.lock[0] ? pick.offers[0][pick.sel[0]] : null;
+      if (pick.special && UP[pick.offers[1][pick.sel[1]]].g === 'team' && lead && UP[lead].g !== 'team') pick.lock[1] = false;
+      if (lead && UP[lead].g === 'team') { pick.sel[1] = pick.offers[1].indexOf(lead); pick.lock[1] = true; }
+      else if (pick.special) { if (lead && !pick.lock[1]) { do pick.sel[1] = Math.floor(Math.random() * n); while (UP[pick.offers[1][pick.sel[1]]].g === 'team'); pick.lock[1] = true; } }
+      else if (!pick.lock[1] && pick.t > 0.8) { pick.sel[1] = Math.floor(Math.random() * n); pick.lock[1] = true; }
       continue;
     }
     const inp = getInput(p, dt), nav = Math.abs(inp.y) > 0.5 ? Math.sign(inp.y) : 0;
@@ -130,7 +219,7 @@ function pickTick(dt) {
     p.wasAct = inp.act;
   }
   queued.clear();
-  if (!pick.lock[0] || !pick.lock[1]) return;
+  if (!pick.lock[0] || !pick.lock[1] || pickClash()) return;
   const got = pick.offers.map((o, i) => o[pick.sel[i]]);
   for (const p of players) {
     const id = got[p.i]; p.lv[id] = L(p, id) + 1;
@@ -139,6 +228,7 @@ function pickTick(dt) {
   }
   for (const p of players) { ring(p.x, p.y, 10, 90, 0.5, COL[p.i], 8); p.wasAct = true; }
   beep(659, 0.15, 'triangle', 0.09); beep(988, 0.35, 'triangle', 0.08);
+  if (pick.special) { retrain(); shakeTo(8); flash(0.3); for (const p of players) ring(p.x, p.y, 10, 220, 0.7, COL[p.i], 10, 1); }
   pick = null; state = 'play';
 }
 
@@ -163,12 +253,13 @@ function noise(d = 0.1, v = 0.12, freq = 900) {
 }
 
 // ---------- Feel: these run on real time, so they keep moving during slow motion ----------
-const fx = { rings: [], bolts: [], slowT: 0, slowS: 1, zoom: 0, zx: W / 2, zy: H / 2, camX: 0, camY: 0, flash: 0 };
+const fx = { clock: 0, froze: -9, frozeV: 0, rings: [], bolts: [], slowT: 0, slowS: 1, zoom: 0, zx: W / 2, zy: H / 2, camX: 0, camY: 0, flash: 0 };
 function ring(x, y, r0, r1, t, c, w = 6, warp = 0) { fx.rings.push({ x, y, r0, r1, t, m: t, c, w, warp }); }
 function slow(scale, t) { if (T.slowmo && (fx.slowT <= 0 || scale <= fx.slowS)) { fx.slowS = scale; fx.slowT = t; } }
 function kick(a, n) { fx.camX += Math.cos(a) * n * T.kick; fx.camY += Math.sin(a) * n * T.kick; }
 function punch(x, y, n) { fx.zoom = Math.max(fx.zoom, n * T.zoom); fx.zx = x; fx.zy = y; }
 function updateFx(dt) {
+  fx.clock += dt;
   shake = Math.max(0, shake - dt * 30); fx.slowT -= dt; fx.flash = Math.max(0, fx.flash - dt * 4);
   const k = Math.pow(0.8, dt * 60); fx.zoom *= k; fx.camX *= k; fx.camY *= k;
   for (const o of fx.rings) o.t -= dt;
@@ -274,20 +365,22 @@ function start(withBot) {
   players = [0, 1].map(i => ({
     i, x: W / 2 + (i ? 130 : -130), y: H / 2 + 20, r: 15, hp: T.playerHP, face: i ? Math.PI : 0,
     inv: 0, dodgeT: 0, dodgeCd: 0, dx: 0, dy: 0, hold: 0, wasAct: false, wasDodge: false,
-    cd: 0, anim: 0, animKind: '', down: false, revive: 0, kx: 0, ky: 0, think: 0, sq: 0, sqA: 0, tryT: -1, lv: {}, navY: 0, pf: 0, caughtT: -9, caughtTid: 0, noSwing: false,
+    cd: 0, anim: 0, animKind: '', down: false, revive: 0, kx: 0, ky: 0, think: 0, sq: 0, sqA: 0, tryT: -1, lv: {}, navY: 0, pf: 0, caughtT: -9, caughtTid: 0, noSwing: false, shield: false, shT: 0, windUsed: false, sweetN: 0, slipped: new Set(),
   }));
-  pick = null; picked = true; shots = []; fires = []; worms = [];
+  pick = null; picked = true; shots = []; fires = []; bombs = []; balls = []; worms = [];
   showMenu(false);
-  sword = { mode: 'held', by: 0, x: 0, y: 0, vx: 0, vy: 0, spin: 0, tid: 0, bounces: 0, hit: new Set(), trail: [] };
+  sword = { mode: 'held', by: 0, x: 0, y: 0, vx: 0, vy: 0, spin: 0, tid: 0, bounces: 0, boom: false, back: false, fuse: 0, over: false, hit: new Set(), trail: [] };
   foes = []; bolts = []; parts = []; texts = [];
   wave = 0; waveT = 1.2; combo = 0; heat = 0; heatT = 0; bestCombo = 0; kills = 0; shake = 0; stop = 0;
   Object.assign(fx, { rings: [], bolts: [], slowT: 0, zoom: 0, camX: 0, camY: 0, flash: 0 });
   state = 'play';
 }
 
+// 0 up to wave 5, 1 from wave 25: enemies wind up faster, attack more often and shoot faster.
+const danger = () => clamp((wave - 5) / 20, 0, 1);
 function spawnWave() {
   wave++;
-  const n = Math.min(2 + Math.ceil(wave * 1.5), 26), tough = Math.floor(wave / 4 + (wave / 10) ** 2), spit = Math.min(Math.floor(wave / 2), 6);
+  const n = Math.min(2 + Math.ceil(wave * 1.5), 26), tough = Math.floor(wave / 3.5 + (wave / 8) ** 2), spit = Math.min(Math.floor(wave / 2), 6);
   for (let k = 0; k < n; k++) {
     const kind = k < spit ? 'spitter' : 'skeleton';
     let x, y, tries = 0;
@@ -296,9 +389,12 @@ function spawnWave() {
     foes.push({
       id: nextId++, kind, x, y, r: kind === 'spitter' ? 15 : 14, hp: (kind === 'spitter' ? 2 : 3) + tough,
       speed: kind === 'spitter' ? 70 : rand(80, 105) + wave * 2, spawn: 0.8 + k * 0.07,
-      stun: 0, kx: 0, ky: 0, wind: 0, cd: rand(0.6, 2), flash: 0, a: 0, chill: 0, burn: 0,
+      stun: 0, kx: 0, ky: 0, wind: 0, cd: rand(0.6, 2), flash: 0, a: 0, chill: 0, burn: 0, orb: 0, beam: 0, venom: 0, venT: 0, max: (kind === 'spitter' ? 2 : 3) + tough,
     });
   }
+  for (const p of players) p.windUsed = false;
+  const hot = Math.max(L(players[0], 'hot'), L(players[1], 'hot'));
+  if (hot && heat < hot) { heat = hot; heatT = T.chainGrace + 2; }
   say(W / 2, 130, 'WAVE ' + wave, '#fff', 30, 1.4);
 }
 function say(x, y, s, c = '#fff', size = 16, t = 0.8) { texts.push({ x, y, s, c, size, t, m: t }); }
@@ -320,7 +416,8 @@ function hitFoe(f, dmg, a, force, by = null, soft = false) {
   f.hp -= dmg; f.flash = 0.1;
   if (!soft) {
     f.wind = 0; f.stun = Math.max(f.stun, 0.25); f.kx = Math.cos(a) * force; f.ky = Math.sin(a) * force;
-    stop = Math.max(stop, 0.035); shakeTo(4);
+    if (sword.mode !== 'fly') freeze(T.hitFreeze); else if (!sword.froze) { sword.froze = true; freeze(T.hitFreeze); }
+    shakeTo(4);
   }
   if (f.hp <= 0) {
     kills++; ring(f.x, f.y, 6, 42, 0.22, '#ffffff', 4); noise(0.09, 0.1, 1400);
@@ -330,8 +427,88 @@ function hitFoe(f, dmg, a, force, by = null, soft = false) {
     if (by) onKill(by, f, soft);
   } else { burst(f.x, f.y, '#fff', soft ? 2 : 5); beep(280, 0.06, 'square', soft ? 0.015 : 0.04, -100); }
 }
+// Damage of a sword hit by p, with crits and conditional bonuses.
+function swordDmg(p, f, base) {
+  let d = base + (p.hp <= 2 ? 2 * L(p, 'rage') : 0);
+  if (L(p, 'exec') && f.hp < f.max / 2) d *= 2;
+  if (Math.random() < 0.12 * L(p, 'crit')) { d *= 3; say(f.x, f.y - 22, 'CRIT', '#ff6b4a', 16); }
+  return d;
+}
+function swordTouch(p, f) {                                // effects every sword hit applies
+  if (L(p, 'frost')) f.chill = 2.5;
+  if (L(p, 'venom')) { f.venom = 3 * L(p, 'venom'); f.venBy = p.i; f.venT = Math.max(f.venT, 0.4); }
+}
+function explode(x, y, R, dmg, p) {
+  ring(x, y, 8, R, 0.3, '#ff9f50', 9); burst(x, y, '#ffd166', 14, 320); noise(0.18, 0.16, 700); shakeTo(6);
+  for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && Math.hypot(f.x - x, f.y - y) < R + f.r) hitFoe(f, dmg, Math.atan2(f.y - y, f.x - x), 300, p);
+}
+function deflect(p, R) {
+  if (L(p, 'deflect')) for (const b of bolts) if (!b.dead && dist(p, b) < R + 12) {
+    b.dead = true; const a = Math.atan2(b.y - p.y, b.x - p.x);
+    shots.push({ id: nextId++, x: b.x, y: b.y, vx: Math.cos(a) * 520, vy: Math.sin(a) * 520, by: p.i, kind: 2, dmg: 3, hit: new Set() });
+    beep(900, 0.08, 'triangle', 0.08, 400); ring(b.x, b.y, 4, 26, 0.2, '#ffffff', 4);
+  }
+}
+function throwExtras(p, f) {                               // effects of a thrown hit
+  if (L(p, 'storm')) for (const o of foes.filter(o => o !== f && o.spawn <= 0 && o.hp > 0 && dist(o, f) < 170).sort((a, b) => dist(a, f) - dist(b, f)).slice(0, L(p, 'storm'))) { bolt(f.x, f.y, o.x, o.y); hitFoe(o, 1, 0, 0, p, true); }
+  if (f.hp <= 0 && L(p, 'keg')) explode(f.x, f.y, 80, 2 * L(p, 'keg'), p);
+}
+// Aim for the special weapons. Without a mouse or right stick, pick the nearest enemy.
+function aimFor(p, inp) {
+  if (inp.aim != null) return inp.aim;
+  const f = foes.filter(f => f.spawn <= 0 && dist(p, f) < 460).sort((a, b) => dist(p, a) - dist(p, b))[0];
+  return f ? Math.atan2(f.y - p.y, f.x - p.x) : p.face;
+}
+function shuriken(p, a) {
+  p.cd = 0.45 * (1 - 0.2 * L(p, 'quick')); p.face = a; p.sq = 0.2; p.sqA = a; beep(1200, 0.05, 'triangle', 0.04, -500);
+  const n = 1 + L(p, 'triple');
+  for (let i = 0, k = -(n - 1) / 2; i < n; i++, k++) shots.push({ id: nextId++, x: p.x, y: p.y, vx: Math.cos(a + k * 0.16) * 720, vy: Math.sin(a + k * 0.16) * 720, by: p.i, kind: 3, life: 0.5, left: 2 * L(p, 'bounce'), hit: new Set() });
+}
+function lob(p, a) {
+  p.cd = 0.85; p.face = a; p.sq = 0.3; p.sqA = a; beep(180, 0.15, 'sine', 0.1, 260);
+  bombs.push({ x: p.x, y: p.y, vx: Math.cos(a) * 360, vy: Math.sin(a) * 360, t: 0.55, by: p.i, dmg: 3 + L(p, 'bomb') });
+}
+// Tether and Wrecking Ball
+function updateForms(dt) {
+  const [a, b] = players;
+  for (const f of foes) f.beam -= dt;
+  if (form('potato') && sword.mode === 'held' && foes.length) {
+    const p = players[sword.by], was = sword.fuse; sword.fuse += dt;
+    if (Math.floor(was * 3) !== Math.floor(sword.fuse * 3) && sword.fuse > 2) beep(500 + sword.fuse * 150, 0.05, 'square', 0.05);
+    if (sword.fuse >= 4) { sword.fuse = 0; explode(p.x, p.y, 110, 3, p); breakChain(); hurt(p, p.x, p.y + 1); }
+  }
+  if (form('tether')) {
+    const len = dist(a, b), on = !a.down && !b.down && len < T.tetherRange;
+    sword.over = on && heat > 0 && a.wasAct && b.wasAct;
+    if (sword.over) { heatT = 0.2; heat = Math.max(0, heat - 1.3 * dt); }
+    if (on) for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && f.beam <= 0) {
+      const t = clamp(((f.x - a.x) * (b.x - a.x) + (f.y - a.y) * (b.y - a.y)) / (len * len || 1), 0, 1), p = t < 0.5 ? a : b;   // each half uses that hero's upgrades
+      if (Math.hypot(f.x - a.x - (b.x - a.x) * t, f.y - a.y - (b.y - a.y) * t) > f.r + (sword.over ? 20 : 7) * bladeSize(p)) continue;
+      f.beam = 0.25; if (!sword.over) addHeat(p, 0.12);
+      hitFoe(f, swordDmg(p, f, (1 + L(p, 'sharp') * 0.5 + heat * 0.2) * (sword.over ? 2.5 : 1)), 0, 0, p, true); swordTouch(p, f); throwExtras(p, f);
+    }
+  }
+  if (form('ball')) for (const o of balls) {
+    const up = players.filter(p => !p.down);
+    let ax = ((a.x + b.x) / 2 - o.x) * 26, ay = ((a.y + b.y) / 2 - o.y) * 26;
+    for (const p of up) if (p.wasAct) { ax += (p.x - o.x) * 22; ay += (p.y - o.y) * 22; }
+    o.vx += ax * dt; o.vy += ay * dt; const k = Math.exp(-1.1 * dt); o.vx *= k; o.vy *= k;
+    o.x += o.vx * dt; o.y += o.vy * dt;
+    if (o.x < WALL + 20 || o.x > W - WALL - 20) { o.vx *= -0.7; o.x = clamp(o.x, WALL + 20, W - WALL - 20); }
+    if (o.y < TOP + 20 || o.y > H - WALL - 20) { o.vy *= -0.7; o.y = clamp(o.y, TOP + 20, H - WALL - 20); }
+    const v = Math.hypot(o.vx, o.vy), p = dist(o, a) < dist(o, b) ? a : b;
+    if (v > 110) for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && f.beam <= 0 && dist(o, f) < f.r + 22 * bladeSize(p)) {
+      f.beam = 0.35; addHeat(p, 0.2);
+      hitFoe(f, swordDmg(p, f, 1 + Math.floor(v / 200) + L(p, 'sharp') + Math.floor(heat / 2)), 0, 0, p, true); swordTouch(p, f); throwExtras(p, f);
+      f.stun = Math.max(f.stun, 0.3); f.wind = 0; f.kx = o.vx * 0.9; f.ky = o.vy * 0.9; shakeTo(2 + v / 160); noise(0.07, 0.1, 500); if (v > 420) freeze(0.03);
+    }
+  }
+}
 function onKill(p, f, soft) {
-  if (!soft && worms.length < 8 && Math.random() < 0.15 * L(p, 'worms')) {
+  if (L(p, 'grave') && worms.filter(w => w.sk && w.by === p.i).length < 6 && Math.random() < 0.45) {
+    worms.push({ id: nextId++, x: f.x, y: f.y, r: 12, a: 0, t: 10, cd: 0.4, by: p.i, sk: 1 }); ring(f.x, f.y, 4, 30, 0.4, COL[p.i], 4);
+  }
+  if (!soft && worms.filter(w => !w.pet && !w.sk).length < 8 && Math.random() < 0.15 * L(p, 'worms')) {
     worms.push({ id: nextId++, x: f.x, y: f.y, r: 8, a: rand(0, 6), t: 9, cd: 0.3, by: p.i });
     say(f.x, f.y - 20, 'worm!', '#ff9ecb', 14);
   }
@@ -339,14 +516,23 @@ function onKill(p, f, soft) {
 }
 function hurt(p, fromX, fromY) {
   if (p.inv > 0 || p.dodgeT > 0 || p.down) return false;
-  p.hp--; p.inv = T.hurtInvuln;
+  if (p.shield) {
+    p.shield = false; p.shT = [22, 16, 12][L(p, 'shield') - 1] || 22; p.inv = 0.6;
+    ring(p.x, p.y, 16, 60, 0.3, '#9fdcff', 8); beep(700, 0.15, 'triangle', 0.09, -300); shakeTo(4);
+    return true;
+  }
+  p.hp--; p.inv = T.hurtInvuln + 0.5 * L(p, 'skin');
+  if (p.hp <= 0 && L(p, 'wind') && !p.windUsed) {
+    p.hp = 1; p.windUsed = true; p.inv = 2; say(p.x, p.y - 40, 'SECOND WIND!', '#8ee58a', 20, 1.2); slow(0.3, 0.3);
+    explode(p.x, p.y, 130, 2, p);
+  }
   if (L(p, 'thorns')) {
     ring(p.x, p.y, 10, 110, 0.35, '#ff9ecb', 8);
     for (const f of foes) if (f.spawn <= 0 && dist(p, f) < 110 + f.r) hitFoe(f, 2 * L(p, 'thorns'), Math.atan2(f.y - p.y, f.x - p.x), 380, p);
   }
   const a = Math.atan2(p.y - fromY, p.x - fromX);
   p.kx = Math.cos(a) * 320; p.ky = Math.sin(a) * 320;
-  shakeTo(9); stop = 0.06; burst(p.x, p.y, '#ff4d5e', 12); beep(110, 0.2, 'sawtooth', 0.08, -60);
+  shakeTo(9); freeze(0.06); burst(p.x, p.y, '#ff4d5e', 12); beep(110, 0.2, 'sawtooth', 0.08, -60);
   if (p.hp <= 0) {
     p.down = true; p.revive = 0; p.hold = 0;
     if (sword.mode === 'held' && sword.by === p.i) { dropSword(p.x, p.y); breakChain(); }
@@ -355,10 +541,15 @@ function hurt(p, fromX, fromY) {
   }
   return true;
 }
-const holdTime = () => T.holdToThrow * (1 - T.chainCharge * heat);
+const holdTime = () => T.holdToThrow * (1 - 0.25 * L(players[sword.by], 'quick')) * (1 - T.chainCharge * heat);
 const throwSpeed = () => T.throwSpeed * (1 + T.chainSpeed * heat);
 function breakChain() { heat = 0; heatT = 0; combo = 0; }
 function dropSword(x, y) { sword.mode = 'ground'; sword.x = x; sword.y = y; sword.trail = []; }
+// Hitstop. Freezes must not pile up when many enemies are hit, or the game feels laggy.
+function freeze(v) {
+  if (fx.clock - fx.froze < 0.3 && v <= fx.frozeV) return;
+  stop = Math.max(stop, v); fx.froze = fx.clock; fx.frozeV = v;
+}
 function shakeTo(v) { shake = Math.max(shake, v); }
 function flash(v) { fx.flash = v * T.flash; }
 function dust(x, y, a, h, c) {                             // thrown out behind the thrower
@@ -369,8 +560,8 @@ function dust(x, y, a, h, c) {                             // thrown out behind 
 }
 function bolt(x1, y1, x2, y2) { fx.bolts.push({ x1, y1, x2, y2, t: 0.18 }); }
 function throwSword(p) {
-  const q = players[1 - p.i], a = Math.atan2(q.y - p.y, q.x - p.x), v = throwSpeed();
-  Object.assign(sword, { mode: 'fly', by: p.i, x: p.x, y: p.y, sx: p.x, sy: p.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, hit: new Set(), trail: [], bounces: 0, tid: sword.tid + 1, fireD: 0 });
+  const q = players[1 - p.i], boom = L(q, 'ninja') > 0, a = boom ? p.face : Math.atan2(q.y - p.y, q.x - p.x), v = throwSpeed();
+  Object.assign(sword, { mode: 'fly', by: p.i, x: p.x, y: p.y, sx: p.x, sy: p.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, hit: new Set(), trail: [], bounces: 0, froze: false, boom, back: false, prev: 0, fuse: 0, tid: sword.tid + 1, fireD: 0 });
   for (let k = 1; k <= L(p, 'triple'); k++) for (const sgn of [-1, 1]) {
     const b = a + sgn * 0.2 * k;
     shots.push({ id: nextId++, x: p.x, y: p.y, vx: Math.cos(b) * v * 0.9, vy: Math.sin(b) * v * 0.9, by: p.i, hit: new Set() });
@@ -385,7 +576,8 @@ function throwSword(p) {
   p.face = a; p.cd = 0.15; beep(500 + heat * 80, 0.12, 'triangle', 0.08, 500);
 }
 function catchSword(q) {
-  const n = sword.hit.size, a = Math.atan2(sword.vy, sword.vx);
+  const n = sword.hit.size + (sword.prev || 0), a = Math.atan2(sword.vy, sword.vx);
+  sword.fuse = 0;
   const perfect = q.pf === sword.tid || (q.tryT >= 0 && time - q.tryT <= perfectWin(q));
   sword.mode = 'held'; sword.by = q.i; sword.trail = []; q.cd = 0;
   q.caughtT = time; q.caughtTid = sword.tid;
@@ -406,10 +598,19 @@ function catchSword(q) {
   ring(q.x, q.y, 14, R, 0.32, COL[q.i], 9 + h * 6, h >= 1 ? 1 : 0);
   burst(q.x, q.y, COL[q.i], 10 + Math.round(h * 14), 260 + h * 200);
   q.kx += Math.cos(a) * (110 + h * 120); q.ky += Math.sin(a) * (110 + h * 120); q.sq = -0.4 - h * 0.15; q.sqA = a;
-  stop = Math.max(stop, 0.035); slow(0.5, 0.06); shakeTo(3.5 + h * 4); kick(a, 9 + h * 8); punch(q.x, q.y, 0.025 + h * 0.02);
+  freeze(0.035); slow(0.5, 0.06); shakeTo(3.5 + h * 4); kick(a, 9 + h * 8); punch(q.x, q.y, 0.025 + h * 0.02);
   rumble(q.i, 0.5 + h * 0.3, 90);
   beep(chainNote(), 0.16, 'triangle', 0.11); beep(75, 0.14, 'sine', 0.2, -35); noise(0.06, 0.12, 3200);
   if (perfect) perfectCatch(q);
+  if (form('potato')) explode(q.x, q.y, 105 + h * 40, 2 + Math.floor(heat / 2), q);
+  if (form('swap')) {
+    const o = players[1 - q.i];
+    if (!o.down) {
+      [q.x, o.x] = [o.x, q.x]; [q.y, o.y] = [o.y, q.y];
+      for (const p of players) { p.inv = Math.max(p.inv, 0.4); p.kx = p.ky = 0; explode(p.x, p.y, 85, 2, p); }
+      bolt(q.x, q.y, o.x, o.y);
+    }
+  }
 }
 // Pitch climbs a scale with the chain, so a long rally sounds like it is building.
 const chainNote = () => 392 * Math.pow(2, [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24][Math.min(combo, 10)] / 12);
@@ -425,6 +626,9 @@ function perfectCatch(q) {
   q.hold = T.holdToThrow;                                  // fully charged: a tap volleys, a hold keeps it ready
   const h = heat / T.chainMax, R = T.blastRadius + h * 45 + 30 + L(q, 'shock') * 25;
   for (const f of foes) if (f.spawn <= 0 && dist(q, f) < R + f.r) hitFoe(f, 1, Math.atan2(f.y - q.y, f.x - q.x), T.blastForce * (1 + h * 0.6), q);
+  if (L(q, 'sweet') && ++q.sweetN >= (L(q, 'sweet') > 1 ? 5 : 8)) {
+    q.sweetN = 0; if (q.hp < maxHp(q)) { q.hp++; say(q.x, q.y - 34, '+1', '#8ee58a', 20); }
+  }
   if (L(q, 'zap')) {
     const near = foes.filter(f => f.spawn <= 0 && f.hp > 0).sort((a, b) => dist(q, a) - dist(q, b)).slice(0, 1 + 2 * L(q, 'zap'));
     for (const f of near) { bolt(q.x, q.y, f.x, f.y); hitFoe(f, 2, Math.atan2(f.y - q.y, f.x - q.x), 120, q); }
@@ -433,22 +637,25 @@ function perfectCatch(q) {
   say(q.x, q.y - 62, 'PERFECT!', '#fff', 22, 0.7);
   ring(q.x, q.y, 14, R, 0.32, COL[q.i], 9 + h * 6, 1); ring(q.x, q.y, 6, R * 1.5, 0.45, '#ffffff', 5);
   flash(0.22); burst(q.x, q.y, '#ffffff', 14, 420);
-  stop = Math.max(stop, 0.07); slow(0.25, 0.13); shakeTo(7 + h * 4); punch(q.x, q.y, 0.06 + h * 0.02); rumble(q.i, 1, 160);
+  freeze(0.07); slow(0.25, 0.13); shakeTo(7 + h * 4); punch(q.x, q.y, 0.06 + h * 0.02); rumble(q.i, 1, 160);
   beep(chainNote() * 1.5, 0.22, 'triangle', 0.09); beep(chainNote() * 2, 0.3, 'sine', 0.07);
 }
 function swing(p) {
   p.cd = T.swingCooldown; p.anim = 0.16; p.animKind = 'swing'; beep(360, 0.07, 'triangle', 0.06, -200);
   for (const f of foes) if (f.spawn <= 0 && dist(p, f) < T.swingRange * bladeSize(p) + f.r) {
     const a = Math.atan2(f.y - p.y, f.x - p.x);
-    if (dist(p, f) < p.r + f.r || Math.abs(angDiff(a, p.face)) < T.swingArc) { hitFoe(f, T.swingDamage, a, 260, p); if (L(p, 'frost')) f.chill = 2.5; }
+    if (dist(p, f) < p.r + f.r || L(p, 'whirl') || Math.abs(angDiff(a, p.face)) < T.swingArc) { hitFoe(f, swordDmg(p, f, T.swingDamage), a, 260, p); swordTouch(p, f); }
   }
+  if (L(p, 'beam')) shots.push({ id: nextId++, x: p.x, y: p.y, vx: Math.cos(p.face) * 560, vy: Math.sin(p.face) * 560, by: p.i, kind: 1, dmg: L(p, 'beam'), hit: new Set() });
+  deflect(p, T.swingRange * bladeSize(p));
 }
 function shove(p) {
   p.cd = T.shoveCooldown; p.anim = 0.16; p.animKind = 'shove'; beep(200, 0.08, 'sine', 0.09, -80);
-  for (const f of foes) if (f.spawn <= 0 && dist(p, f) < T.shoveRange + f.r) {
+  deflect(p, T.shoveRange * (1 + 0.3 * L(p, 'push')));
+  for (const f of foes) if (f.spawn <= 0 && dist(p, f) < T.shoveRange * (1 + 0.3 * L(p, 'push')) + f.r) {
     const a = Math.atan2(f.y - p.y, f.x - p.x);
     if (dist(p, f) < p.r + f.r || Math.abs(angDiff(a, p.face)) < 1.4) {
-      f.stun = T.shoveStun; f.wind = 0; f.kx = Math.cos(a) * T.shoveForce; f.ky = Math.sin(a) * T.shoveForce;
+      f.stun = T.shoveStun * (1 + 0.3 * L(p, 'push')); f.wind = 0; f.kx = Math.cos(a) * T.shoveForce; f.ky = Math.sin(a) * T.shoveForce;
       burst(f.x, f.y, '#fff', 4); shakeTo(3);
       if (L(p, 'bash')) hitFoe(f, L(p, 'bash'), a, T.shoveForce, p);
     }
@@ -470,32 +677,44 @@ function botInput(p, dt) {
     const a = Math.atan2(p.y - threat.y, p.x - threat.x) + 0.9;
     return { x: Math.cos(a), y: Math.sin(a), act: false, dodge: true };
   }
-  if (sword.mode === 'fly' && sword.by !== p.i) {                       // hold still to catch, sometimes volley
+  if (incoming(p)) {                                                    // hold still to catch, sometimes volley
     out.act = sword.lucky && dist(p, sword) - catchR(p) < Math.hypot(sword.vx, sword.vy) * 0.06;
     return out;
   }
   if (has) {
+    const boom = L(q, 'ninja');
+    if (q.down && boom) { go(q.x, q.y, 20); return out; }
     if (q.down) { out.act = p.think < 0.4; if (p.think <= 0) p.think = 0.7; go(q.x, q.y, 60); return out; }
     const d = dist(p, q), ux = (q.x - p.x) / d, uy = (q.y - p.y) / d;
     const lined = live.filter(f => { const t = (f.x - p.x) * ux + (f.y - p.y) * uy; return t > 0 && t < d && Math.abs((f.x - p.x) * uy - (f.y - p.y) * ux) < f.r + 14; }).length;
+    if (boom && near) out.aim = Math.atan2(near.y - p.y, near.x - p.x);
     if (p.hold > 0) { out.act = !p.tap && p.hold < holdTime() + 0.05; return out; }
     p.tap = false;
     if (near && dist(p, near) < 60 && p.cd <= 0 && !p.wasAct) {          // close enough: quick swing
       const a = Math.atan2(near.y - p.y, near.x - p.x);
       p.tap = true; return { x: Math.cos(a) * 0.3, y: Math.sin(a) * 0.3, act: true, dodge: false };
     }
-    if (p.think <= 0 && lined) { out.act = true; p.think = 0.5; return out; }
+    if (p.think <= 0 && (lined || (boom && near && dist(p, near) < 380) || (form('potato') && sword.fuse > 1.8))) { out.act = true; p.think = 0.5; return out; }
     if (near) go(near.x, near.y, live.length <= 3 || p.think < -3 ? 40 : 200);  // hunt down stragglers
     return out;
   }
   if (q.down && dist(p, q) > 30) { go(q.x, q.y, 20); }
   else if (q.down) return out;
   else if (sword.mode === 'ground' && dist(p, sword) < dist(q, sword)) go(sword.x, sword.y, 2);
+  else if ((form('tether') || form('ball')) && near) {                  // sweep the beam or ball through the nearest enemy
+    const f = live.reduce((b, f) => dist(p, f) + dist(q, f) < dist(p, b) + dist(q, b) ? f : b), d = dist(q, f) || 1;
+    if (dist(p, q) > T.tetherRange - 60) go(q.x, q.y);
+    else go(clamp(f.x + (f.x - q.x) / d * 90, 55, W - 55), clamp(f.y + (f.y - q.y) / d * 90, 85, H - 55), 8);
+    if (form('ball')) out.act = time % 1.6 < 0.7;
+  }
   else if (live.length) {                                               // stand so foes are between us
     const cx = live.reduce((s, f) => s + f.x, 0) / live.length, cy = live.reduce((s, f) => s + f.y, 0) / live.length;
-    const a = Math.atan2(cy - q.y, cx - q.x), d = Math.hypot(cx - q.x, cy - q.y) + 130;
+    const a = Math.atan2(cy - q.y, cx - q.x), d = Math.min(Math.hypot(cx - q.x, cy - q.y) + 130, form('tether') ? T.tetherRange - 40 : 900);
     go(clamp(q.x + Math.cos(a) * d, 80, W - 80), clamp(q.y + Math.sin(a) * d, 110, H - 80), 20);
   } else go(q.x + (p.x > q.x ? 200 : -200), q.y, 40);
+  if (near && L(p, 'ninja')) { out.act = true; out.aim = Math.atan2(near.y - p.y, near.x - p.x); return out; }
+  if (near && L(p, 'bomber') && dist(p, near) < 260) { out.act = !p.wasAct; out.aim = Math.atan2(near.y - p.y, near.x - p.x); return out; }
+  if (form('tether') && heat > 3) out.act = true;
   if (near && dist(p, near) < 62 && p.think <= 0) { p.face = Math.atan2(near.y - p.y, near.x - p.x); out.x = Math.cos(p.face) * .3; out.y = Math.sin(p.face) * .3; out.act = !p.wasAct; p.think = 0.5; }
   return out;
 }
@@ -508,13 +727,27 @@ function updateParts(dt) {
   for (const t of texts) { t.t -= dt; t.y -= 22 * dt; }
   texts = texts.filter(t => t.t > 0);
 }
-// Side blades, fire patches and worms
+// Blades circling a hero. Worked out from game time, so both online players see the same thing.
+function orbits(p) {
+  const n = L(p, 'orbit');
+  return Array.from({ length: n }, (_, k) => { const a = time * 3.4 + k / n * Math.PI * 2; return { x: p.x + Math.cos(a) * 50, y: p.y + Math.sin(a) * 50, a }; });
+}
+// Side blades, fire patches, bombs, worms and the other upgrade effects
 function updateExtras(dt) {
   for (const o of shots) {
     o.x += o.vx * dt; o.y += o.vy * dt;
     if (o.x < WALL || o.x > W - WALL || o.y < TOP || o.y > H - WALL) o.dead = true;
-    for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && !o.hit.has(f) && dist(o, f) < f.r + 13 * bladeSize(players[o.by])) {
-      o.hit.add(f); hitFoe(f, 1 + L(players[o.by], 'sharp'), Math.atan2(o.vy, o.vx), 140, players[o.by]); if (L(players[o.by], 'frost')) f.chill = 2.5;
+    if (o.life && (o.life -= dt) <= 0) o.dead = true;      // shuriken have a short range
+    if (!o.dead) for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && !o.hit.has(f) && dist(o, f) < f.r + 13 * bladeSize(players[o.by])) {
+      const p = players[o.by];
+      o.hit.add(f);
+      if (o.kind === 3) {
+        hitFoe(f, swordDmg(p, f, 1 + 0.4 * L(p, 'sharp')), 0, 0, p, true); swordTouch(p, f); throwExtras(p, f); f.kx += o.vx * 0.15; f.ky += o.vy * 0.15;
+        const t = o.left-- > 0 ? foes.filter(t => t.spawn <= 0 && t.hp > 0 && !o.hit.has(t) && dist(o, t) < 260).sort((a, b) => dist(o, a) - dist(o, b))[0] : null;
+        if (t) { const a = Math.atan2(t.y - o.y, t.x - o.x); o.vx = Math.cos(a) * 720; o.vy = Math.sin(a) * 720; } else o.dead = true;
+        break;
+      }
+      hitFoe(f, o.kind ? o.dmg : swordDmg(p, f, 1 + L(p, 'sharp')), Math.atan2(o.vy, o.vx), 140, p); if (!o.kind) swordTouch(p, f);
     }
   }
   shots = shots.filter(o => !o.dead);
@@ -524,13 +757,43 @@ function updateExtras(dt) {
     const o = fires.find(o => dist(o, f) < 18 + f.r);
     if (o) { f.burn = 0.45; hitFoe(f, 1, 0, 0, players[o.by], true); }
   }
+  for (const b of bombs) {
+    if (b.vx) { b.x = clamp(b.x + b.vx * dt, WALL + 8, W - WALL - 8); b.y = clamp(b.y + b.vy * dt, TOP + 8, H - WALL - 8); }
+    if ((b.t -= dt) <= 0) explode(b.x, b.y, 85, b.dmg || 2 * L(players[b.by], 'bomb'), players[b.by]);
+  }
+  bombs = bombs.filter(b => b.t > 0);
+  for (const f of foes) if (f.spawn <= 0 && f.hp > 0) {
+    f.orb -= dt;
+    if (f.venom > 0 && (f.venT -= dt) <= 0) { f.venT = 0.4; f.venom--; burst(f.x, f.y, '#8ee58a', 3, 120); hitFoe(f, 1, 0, 0, players[f.venBy], true); }
+  }
+  for (const p of players) {
+    if (L(p, 'shield') && !p.shield && (p.shT -= dt) <= 0) { p.shield = true; ring(p.x, p.y, 30, 22, 0.3, '#9fdcff', 4); }
+    if (p.down) continue;
+    for (const o of orbits(p)) for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && f.orb <= 0 && dist(o, f) < f.r + 11) {
+      f.orb = 0.5; hitFoe(f, 1, 0, 0, p, true); const a = Math.atan2(f.y - p.y, f.x - p.x); f.kx += Math.cos(a) * 160; f.ky += Math.sin(a) * 160;
+    }
+    if (p.dodgeT > 0 && L(p, 'slip')) for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && !p.slipped.has(f) && dist(p, f) < p.r + f.r + 8) {
+      p.slipped.add(f); hitFoe(f, 2 * L(p, 'slip'), Math.atan2(p.dy, p.dx) + 1.4, 200, p);
+    }
+    for (let k = worms.filter(w => w.pet && w.by === p.i).length; k < L(p, 'pet'); k++) worms.push({ id: nextId++, x: p.x, y: p.y, r: 8, a: rand(0, 6), t: 1, cd: 0.3, by: p.i, pet: 1 });
+  }
+  if (sword.mode === 'ground') {                           // Sword Call: slide to the nearest hero who has it
+    const p = players.filter(p => !p.down && L(p, 'magnet')).sort((a, b) => dist(a, sword) - dist(b, sword))[0];
+    if (p) { const d = dist(p, sword) || 1, v = Math.min(d, 330 * dt); sword.x += (p.x - sword.x) / d * v; sword.y += (p.y - sword.y) / d * v; }
+  }
+  if (sword.mode === 'fly' && L(players[sword.by], 'vortex')) {
+    const R = 70 + 55 * L(players[sword.by], 'vortex');
+    for (const f of foes) if (f.spawn <= 0 && !sword.hit.has(f)) { const d = dist(sword, f); if (d < R && d > 4) { f.x += (sword.x - f.x) / d * 420 * dt; f.y += (sword.y - f.y) / d * 420 * dt; keepIn(f); } }
+  }
   for (const w of worms) {
-    w.t -= dt; w.cd -= dt;
+    if (!w.pet) w.t -= dt;
+    w.cd -= dt;
     const f = foes.filter(f => f.spawn <= 0 && f.hp > 0).reduce((b, f) => !b || dist(w, f) < dist(w, b) ? f : b, null);
     if (f) {
       w.a += clamp(angDiff(Math.atan2(f.y - w.y, f.x - w.x), w.a), -7 * dt, 7 * dt);
-      if (dist(w, f) < f.r + 12 && w.cd <= 0) { w.cd = 0.45; hitFoe(f, 1, 0, 0, players[w.by], true); }
-    } else w.a += Math.sin(time * 3 + w.id) * 2 * dt;
+      if (dist(w, f) < f.r + 12 && w.cd <= 0) { w.cd = 0.45; hitFoe(f, w.pet ? 2 : 1, 0, 0, players[w.by], true); }
+    } else if (w.pet && dist(w, players[w.by]) > 70) { const p = players[w.by]; w.a += clamp(angDiff(Math.atan2(p.y - w.y, p.x - w.x), w.a), -7 * dt, 7 * dt); }
+    else w.a += Math.sin(time * 3 + w.id) * 2 * dt;
     if (!f || dist(w, f) > f.r) { w.x += Math.cos(w.a) * 190 * dt; w.y += Math.sin(w.a) * 190 * dt; }
     keepIn(w);
   }
@@ -554,6 +817,7 @@ function update(dt) {
     else if (inp.x || inp.y) p.face = Math.atan2(inp.y, inp.x);
     if (inp.dodge && !p.wasDodge && p.dodgeCd <= 0) {
       p.dodgeT = T.dodgeTime; p.dodgeCd = T.dodgeCooldown * (1 - 0.25 * L(p, 'dodge')); const da = inp.x || inp.y ? Math.atan2(inp.y, inp.x) : p.face; p.dx = Math.cos(da); p.dy = Math.sin(da);
+      p.slipped = new Set(); if (L(p, 'bomb')) bombs.push({ x: p.x, y: p.y, t: 0.6, by: p.i });
       beep(700, 0.06, 'sine', 0.04, -300);
     }
     if (p.dodgeT > 0) { p.dodgeT -= dt; p.x += p.dx * T.dodgeSpeed * dt; p.y += p.dy * T.dodgeSpeed * dt; }
@@ -566,10 +830,10 @@ function update(dt) {
       if (!inp.act) p.noSwing = false;
     } else {
       p.hold = 0;
-      const incoming = sword.mode === 'fly' && sword.by !== p.i;
-      if (inp.act && !p.wasAct) {
-        if (incoming) { if (p.tryT < 0) p.tryT = net.role === 'host' && p.i === 1 ? time - 9 : time; }  // a guest judges its own timing   // one catch attempt per throw, so mashing fails
-        else if (p.cd <= 0) shove(p);
+      if (L(p, 'ninja')) { if (inp.act && p.cd <= 0) shuriken(p, aimFor(p, inp)); }
+      else if (inp.act && !p.wasAct) {
+        if (incoming(p)) { if (p.tryT < 0) p.tryT = net.role === 'host' && p.i === 1 ? time - 9 : time; }  // a guest judges its own timing   // one catch attempt per throw, so mashing fails
+        else if (p.cd <= 0) L(p, 'bomber') ? lob(p, aimFor(p, inp)) : shove(p);
       }
     }
     p.wasAct = inp.act; p.wasDodge = inp.dodge;
@@ -577,12 +841,12 @@ function update(dt) {
     // Revive: only an unarmed partner can do it.
     const q = players[1 - p.i];
     if (q.down) {
-      if (!has() && dist(p, q) < 46) {
+      if ((!has() || L(q, 'ninja')) && dist(p, q) < 46) {
         q.revive += dt * (1 + L(p, 'medic'));
         if (q.revive >= T.reviveTime) { q.down = false; q.hp = 2; q.inv = 1.5; say(q.x, q.y - 30, 'BACK UP!', COL[q.i], 18); beep(400, 0.25, 'triangle', 0.09, 500); }
       } else q.revive = Math.max(0, q.revive - dt * 0.15);  // drains slowly, so a dodge doesn't undo it
     }
-    if (sword.mode === 'ground' && !p.down && dist(p, sword) < 30) { sword.mode = 'held'; sword.by = p.i; p.cd = 0.1; beep(600, 0.06, 'triangle', 0.06); }
+    if (sword.mode === 'ground' && !p.down && !L(p, 'ninja') && dist(p, sword) < 30) { sword.mode = 'held'; sword.by = p.i; p.cd = 0.1; beep(600, 0.06, 'triangle', 0.06); }
   }
 
   // Sword in flight
@@ -593,14 +857,20 @@ function update(dt) {
       sword.fireD = 30; const t = 0.8 + 0.7 * L(from, 'fire'); fires.push({ x: sword.x, y: sword.y, t, by: sword.by }); if (fires.length > 90) fires.shift();
     }
     for (let s = 0; s < 4 && sword.mode === 'fly'; s++) {
+      if (sword.boom) {                                    // out, then home to the thrower
+        const o = players[sword.by], v = Math.hypot(sword.vx, sword.vy), edge = sword.x < WALL + 10 || sword.x > W - WALL - 10 || sword.y < TOP + 10 || sword.y > H - WALL - 10;
+        if (!sword.back && (edge || Math.hypot(sword.x - sword.sx, sword.y - sword.sy) > 400)) { sword.back = true; sword.tid++; sword.prev = sword.hit.size; sword.hit = new Set(); o.tryT = -1; }
+        if (sword.back && !o.down) { const b = Math.atan2(o.y - sword.y, o.x - sword.x); sword.vx = Math.cos(b) * v; sword.vy = Math.sin(b) * v; }
+      }
       sword.x += sword.vx * dt / 4; sword.y += sword.vy * dt / 4;
       for (const f of foes) if (f.spawn <= 0 && f.hp > 0 && !sword.hit.has(f) && dist(sword, f) < f.r + 15 * bladeSize(from)) {
-        sword.hit.add(f); hitFoe(f, dmg, Math.atan2(sword.vy, sword.vx), 160, from); if (L(from, 'frost')) f.chill = 2.5;
+        sword.hit.add(f); hitFoe(f, swordDmg(from, f, dmg), Math.atan2(sword.vy, sword.vx), 160, from); swordTouch(from, f);
+        throwExtras(from, f);
       }
-      const q = players[1 - sword.by];
-      if (!q.down && dist(sword, q) < catchR(q)) {
+      const q = catcher();
+      if (!q.down && (!sword.boom || sword.back) && dist(sword, q) < catchR(q)) {
         catchSword(q);
-      } else if (sword.x < WALL + 4 || sword.x > W - WALL - 4 || sword.y < TOP + 4 || sword.y > H - WALL - 4) {
+      } else if ((!sword.boom || q.down) && (sword.x < WALL + 4 || sword.x > W - WALL - 4 || sword.y < TOP + 4 || sword.y > H - WALL - 4)) {
         if (sword.bounces < L(from, 'bounce') && !q.down) {       // rebound: head for the partner again
           sword.x = clamp(sword.x, WALL + 6, W - WALL - 6); sword.y = clamp(sword.y, TOP + 6, H - WALL - 6);
           const b = Math.atan2(q.y - sword.y, q.x - sword.x), v = Math.hypot(sword.vx, sword.vy);
@@ -631,11 +901,11 @@ function update(dt) {
     if (f.wind > 0) {
       f.wind -= dt;
       if (f.wind <= 0) {
-        if (f.kind === 'skeleton') { f.kx = Math.cos(f.a) * 330; f.ky = Math.sin(f.a) * 330; f.lunge = 0.2; f.cd = 1.1; }
-        else { bolts.push({ id: nextId++, x: f.x, y: f.y, vx: ux * 210, vy: uy * 210, r: 7 }); f.cd = 2.4; beep(330, 0.1, 'sine', 0.05, 200); }
+        if (f.kind === 'skeleton') { f.kx = Math.cos(f.a) * 330; f.ky = Math.sin(f.a) * 330; f.lunge = 0.2; f.cd = 1.1 - 0.5 * danger(); }
+        else { bolts.push({ id: nextId++, x: f.x, y: f.y, vx: ux * (210 + 130 * danger()), vy: uy * (210 + 130 * danger()), r: 7 }); f.cd = 2.4 - 1.1 * danger(); beep(330, 0.1, 'sine', 0.05, 200); }
       }
     } else if (f.kind === 'skeleton') {
-      if (d < 58 && f.cd <= 0) { f.wind = 0.48; f.a = Math.atan2(uy, ux); }
+      if (d < 58 && f.cd <= 0) { f.wind = 0.48 - 0.18 * danger(); f.a = Math.atan2(uy, ux); }
       else if (d > 34) { f.x += ux * spd * dt; f.y += uy * spd * dt; }
     } else {
       const dir = d < 190 ? -1 : d > 300 ? 1 : 0;
@@ -649,7 +919,7 @@ function update(dt) {
     }
     keepIn(f);
   }
-  updateExtras(dt);
+  updateForms(dt); updateExtras(dt);
   foes = foes.filter(f => f.hp > 0);
   for (const b of bolts) {
     b.x += b.vx * dt; b.y += b.vy * dt;
@@ -684,7 +954,9 @@ function drawSword(x, y, a, s = 1) {
 // Chain meter above whoever has the sword, or is about to catch it.
 function drawMeter() {
   if (sword.mode === 'ground') return;
-  const p = players[sword.mode === 'fly' ? 1 - sword.by : sword.by];
+  if (sword.mode === 'none' && !form('tether') && !form('ball')) return;
+  const mid = { x: (players[0].x + players[1].x) / 2, y: (players[0].y + players[1].y) / 2, hold: 0, i: 0 };
+  const p = sword.mode === 'none' ? mid : sword.mode === 'fly' ? catcher() : players[sword.by];
   if (p.down) return;
   const n = T.chainMax, sw = 11, gap = 2, w = n * (sw + gap) - gap, x = p.x - w / 2, y = p.y - 42;
   const fading = heat > 0 && heatT <= 0 && Math.sin(time * 30) > 0;
@@ -711,11 +983,26 @@ function draw() {
     g.fillStyle = (r * 7 + c * 3) % 5 === 0 ? '#211d2b' : (r + c) % 2 ? '#1d1926' : '#1a1722';
     g.fillRect(x, y, Math.min(49, W - WALL - x), Math.min(49, H - WALL - y));
   }
+  // Team specials
+  if (form('tether') && !players[0].down && !players[1].down) {
+    const [a, b] = players, len = dist(a, b), on = len < T.tetherRange, w = sword.over ? 26 : 9 + heat * 1.2;
+    const line = (c, lw, j) => { g.strokeStyle = c; g.lineWidth = lw; g.beginPath(); g.moveTo(a.x, a.y); for (let k = 1; k < 10; k++) g.lineTo(a.x + (b.x - a.x) * k / 10 + rand(-j, j), a.y + (b.y - a.y) * k / 10 + rand(-j, j)); g.lineTo(b.x, b.y); g.stroke(); };
+    if (on) { const near = len > T.tetherRange * 0.85; line('#ff4d5e44', w * 2.4, 2); line(sword.over ? '#ffd166' : near && Math.sin(time * 30) > 0 ? '#ff4d5e88' : '#ff6b7a', w, sword.over ? 5 : 2); line('#ffffff', w * 0.35, sword.over ? 4 : 1); }
+    else { g.setLineDash([3, 14]); line('#ff4d5e66', 2, 0); g.setLineDash([]); }
+  }
+  for (const o of balls) {
+    for (const p of players) { const n = Math.max(2, Math.round(dist(p, o) / 13)); for (let k = 1; k < n; k++) circle(p.x + (o.x - p.x) * k / n, p.y + (o.y - p.y) * k / n + Math.sin(k / n * Math.PI) * 6, 3.4, k % 2 ? '#8d93a8' : '#5d6275'); }
+    const R = 20 * Math.max(bladeSize(players[0]), bladeSize(players[1]));
+    circle(o.x, o.y + 7, R, '#0006'); g.fillStyle = heat >= 4 ? '#ff8a5c' : '#c3c8d6';
+    for (let k = 0; k < 8; k++) { const a = k / 8 * Math.PI * 2 + (o.x + o.y) * 0.02; g.beginPath(); g.moveTo(o.x + Math.cos(a - 0.3) * R * 0.9, o.y + Math.sin(a - 0.3) * R * 0.9); g.lineTo(o.x + Math.cos(a) * R * 1.45, o.y + Math.sin(a) * R * 1.45); g.lineTo(o.x + Math.cos(a + 0.3) * R * 0.9, o.y + Math.sin(a + 0.3) * R * 0.9); g.fill(); }
+    circle(o.x, o.y, R, heat >= 4 ? '#c2542f' : '#6b7186'); circle(o.x - R * 0.3, o.y - R * 0.35, R * 0.28, '#ffffff55');
+  }
   // Throw preview
   if (sword.mode === 'held') {
     const p = players[sword.by], q = players[1 - sword.by], ready = p.hold >= holdTime();
     g.strokeStyle = ready ? '#ffffffcc' : '#ffffff22'; g.lineWidth = ready ? 3 : 2; g.setLineDash([8, 8]); g.lineDashOffset = -time * 60;
-    g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke(); g.setLineDash([]);
+    g.beginPath(); g.moveTo(p.x, p.y); if (L(q, 'ninja')) g.lineTo(p.x + Math.cos(p.face) * 400, p.y + Math.sin(p.face) * 400); else g.lineTo(q.x, q.y);
+    g.stroke(); g.setLineDash([]);
   }
   for (const o of fires) {
     g.globalAlpha = Math.min(1, o.t * 2) * 0.75; const k = 9 + Math.sin(time * 14 + o.x) * 3;
@@ -726,17 +1013,31 @@ function draw() {
     if (f.spawn > 0) { g.strokeStyle = '#ff4d5e88'; g.lineWidth = 2; g.beginPath(); g.arc(f.x, f.y, f.r * (1 + f.spawn), 0, 7); g.stroke(); continue; }
     circle(f.x, f.y + 6, f.r, '#0006');
     const jx = f.wind > 0 ? rand(-2, 2) : 0;
-    const c = f.flash > 0 ? '#fff' : f.wind > 0 ? '#ff7a6b' : f.stun > 0 ? '#8d93a8' : f.chill > 0 ? '#8fd0ff' : f.kind === 'spitter' ? '#a066ee' : '#ddd5c0';
+    const c = f.flash > 0 ? '#fff' : f.wind > 0 ? '#ff7a6b' : f.stun > 0 ? '#8d93a8' : f.chill > 0 ? '#8fd0ff' : f.venom > 0 ? '#a5e08a' : f.kind === 'spitter' ? '#a066ee' : '#ddd5c0';
     if (f.kind === 'spitter') { g.fillStyle = c; g.beginPath(); g.moveTo(f.x + jx, f.y - 20); g.lineTo(f.x + 16 + jx, f.y + 13); g.lineTo(f.x - 16 + jx, f.y + 13); g.fill(); }
     else { circle(f.x + jx, f.y - 2, f.r, c); g.fillStyle = c; g.fillRect(f.x - 7 + jx, f.y + 7, 14, 8); }
     circle(f.x - 5 + jx, f.y - 1, 3, '#16121d'); circle(f.x + 5 + jx, f.y - 1, 3, '#16121d');
     if (f.stun > 0.3) text('*', f.x + Math.sin(time * 10) * 8, f.y - 16, 18, '#ffe08a');
   }
-  for (const w of worms) for (let k = 5; k >= 0; k--) {
+  for (const w of worms) if (w.sk) {
+    circle(w.x, w.y + 6, 11, '#0006'); circle(w.x, w.y - 2, 11, COL[w.by]); g.fillStyle = COL[w.by]; g.fillRect(w.x - 6, w.y + 5, 12, 7);
+    circle(w.x - 4, w.y - 1, 2.6, '#16121d'); circle(w.x + 4, w.y - 1, 2.6, '#16121d');
+  } else for (let k = 5; k >= 0; k--) {
     const wob = Math.sin(time * 16 + k * 1.1 + w.id) * 4;
-    circle(w.x - Math.cos(w.a) * k * 6 - Math.sin(w.a) * wob, w.y - Math.sin(w.a) * k * 6 + Math.cos(w.a) * wob, 8 - k * 0.8, k ? '#e87bb0' : '#ff9ecb');
+    circle(w.x - Math.cos(w.a) * k * 6 - Math.sin(w.a) * wob, w.y - Math.sin(w.a) * k * 6 + Math.cos(w.a) * wob, (8 - k * 0.8) * (w.pet ? 1.45 : 1), w.pet ? (k ? COL[w.by] + 'cc' : COL[w.by]) : k ? '#e87bb0' : '#ff9ecb');
   }
-  for (const o of shots) { g.globalAlpha = 0.85; drawSword(o.x, o.y, Math.atan2(o.vy, o.vx), 0.75 * bladeSize(players[o.by])); g.globalAlpha = 1; }
+  for (const b of bombs) {
+    circle(b.x, b.y, 10, '#15121c'); circle(b.x, b.y, 7, Math.sin(b.t * 45) > 0 ? '#ff6b4a' : '#4a4259'); circle(b.x + 7, b.y - 9, 2.5, '#ffd166');
+  }
+  for (const o of shots) if (o.kind) {
+    const a = Math.atan2(o.vy, o.vx); g.strokeStyle = o.kind === 2 ? '#d9b0ff' : COL[o.by]; g.lineWidth = 6;
+    if (o.kind === 2) circle(o.x, o.y, 8, '#ffffff');
+    else if (o.kind === 3) {
+      const R = 11 * bladeSize(players[o.by]); g.fillStyle = '#eaf4ff'; g.beginPath();
+      for (let k = 0; k < 8; k++) { const b = time * 28 + k * Math.PI / 4, q = k % 2 ? R * 0.35 : R; g.lineTo(o.x + Math.cos(b) * q, o.y + Math.sin(b) * q); }
+      g.fill(); circle(o.x, o.y, 2.5, COL[o.by]);
+    } else { g.beginPath(); g.arc(o.x - Math.cos(a) * 18, o.y - Math.sin(a) * 18, 26, a - 0.9, a + 0.9); g.stroke(); }
+  } else { g.globalAlpha = 0.85; drawSword(o.x, o.y, Math.atan2(o.vy, o.vx), 0.75 * bladeSize(players[o.by])); g.globalAlpha = 1; }
   for (const b of bolts) { circle(b.x, b.y, b.r + 4, '#b77bff44'); circle(b.x, b.y, b.r, '#d9b0ff'); }
   if (sword.mode === 'ground') {
     g.strokeStyle = '#ffe08a'; g.lineWidth = 2; g.beginPath(); g.arc(sword.x, sword.y, 24 + Math.sin(time * 8) * 4, 0, 7); g.stroke();
@@ -749,7 +1050,7 @@ function draw() {
       g.strokeStyle = '#ffffff44'; g.lineWidth = 4; g.beginPath(); g.arc(p.x, p.y, 27, 0, 7); g.stroke();
       g.strokeStyle = '#8ee58a'; g.beginPath(); g.arc(p.x, p.y, 27, -1.57, -1.57 + 6.283 * p.revive / T.reviveTime); g.stroke();
       const q = players[1 - p.i];
-      if (sword.mode === 'held' && sword.by === q.i && dist(p, q) < 90) text('throw the sword away to revive', p.x, p.y - 38, 13);
+      if (sword.mode === 'held' && sword.by === q.i && !L(p, 'ninja') && dist(p, q) < 90) text('throw the sword away to revive', p.x, p.y - 38, 13);
       continue;
     }
     g.globalAlpha = p.inv > 0 && Math.sin(time * 40) > 0 ? 0.35 : p.dodgeT > 0 ? 0.6 : 1;
@@ -758,10 +1059,19 @@ function draw() {
     circle(p.x + Math.cos(p.face) * 7 - Math.sin(p.face) * 4, p.y + Math.sin(p.face) * 7 + Math.cos(p.face) * 4, 2.5, '#111');
     circle(p.x + Math.cos(p.face) * 7 + Math.sin(p.face) * 4, p.y + Math.sin(p.face) * 7 - Math.cos(p.face) * 4, 2.5, '#111');
     g.restore(); g.globalAlpha = 1;
+    if (L(p, 'ninja')) {                                    // headband
+      const a = p.face, bx = p.x - Math.cos(a) * 12, by = p.y - Math.sin(a) * 12; g.strokeStyle = '#ff4d5e'; g.lineWidth = 4;
+      for (const k of [-0.35, 0.35]) { g.beginPath(); g.moveTo(bx, by); g.lineTo(bx - Math.cos(a + k) * 14, by - Math.sin(a + k) * 14 + Math.sin(time * 14 + k * 5) * 3); g.stroke(); }
+    }
+    if (form('potato') && sword.mode === 'held' && sword.by === p.i && sword.fuse > 0) {
+      const k = sword.fuse / 4; g.strokeStyle = k > 0.6 && Math.sin(time * 30) > 0 ? '#ffffff' : '#ff6b4a'; g.lineWidth = 4; g.beginPath(); g.arc(p.x, p.y, 27, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (1 - k)); g.stroke();
+    }
+    if (p.shield) { g.strokeStyle = '#9fdcffcc'; g.lineWidth = 3; g.beginPath(); g.arc(p.x, p.y, 21 + Math.sin(time * 4), 0, 7); g.stroke(); }
+    for (const o of orbits(p)) drawSword(o.x, o.y, o.a + Math.PI / 2, 0.5);
     if (p.anim > 0) {
       const sw = p.animKind === 'swing', R = sw ? T.swingRange * bladeSize(p) : T.shoveRange;
       g.strokeStyle = sw ? '#ffffffbb' : COL[p.i] + '99'; g.lineWidth = sw ? 12 : 7;
-      g.beginPath(); g.arc(p.x, p.y, R * (sw ? 0.85 : 1 - p.anim * 3), p.face - T.swingArc, p.face + T.swingArc); g.stroke();
+      g.beginPath(); g.arc(p.x, p.y, R * (sw ? 0.85 : 1 - p.anim * 3), p.face - (sw && L(p, 'whirl') ? Math.PI : T.swingArc), p.face + (sw && L(p, 'whirl') ? Math.PI : T.swingArc)); g.stroke();
     }
     if (sword.mode === 'held' && sword.by === p.i) {
       const a = p.anim > 0 ? p.face + (0.08 - p.anim) * 15 : p.hold > 0 ? p.face + 2.4 : p.face + 0.7;
@@ -769,14 +1079,14 @@ function draw() {
     }
   }
   if (sword.mode === 'fly') {
-    const h = heat / T.chainMax, tr = sword.trail, q = players[1 - sword.by];
+    const h = heat / T.chainMax, tr = sword.trail, q = catcher();
     g.lineCap = 'round';
     for (let i = 1; i < tr.length; i++) {
       g.globalAlpha = i / tr.length * 0.7; g.strokeStyle = h > 0.7 ? '#ff8a5c' : COL[sword.by]; g.lineWidth = i * (1.4 + h * 1.4);
       g.beginPath(); g.moveTo(tr[i - 1].x, tr[i - 1].y); g.lineTo(tr[i].x, tr[i].y); g.stroke();
     }
     g.globalAlpha = 1; g.lineCap = 'butt';
-    if (!q.down && q.tryT < 0) {                             // timing ring: tap when it turns white
+    if (incoming(q) && !q.down && q.tryT < 0) {                             // timing ring: tap when it turns white
       const d = Math.max(0, dist(sword, q) - catchR(q)), now = d / Math.hypot(sword.vx, sword.vy) <= perfectWin(q);
       g.strokeStyle = now ? '#ffffff' : COL[q.i] + '88'; g.lineWidth = now ? 5 : 2;
       g.beginPath(); g.arc(q.x, q.y, 22 + Math.min(d * 0.3, 80), 0, 7); g.stroke();
@@ -845,7 +1155,7 @@ function drawHead(p, x, y, happy) {
 }
 function drawPick() {
   g.fillStyle = '#0d0b12e6'; g.fillRect(0, 0, W, H);
-  text('CHOOSE AN UPGRADE', W / 2, 92, 32);
+  text(pick.special ? 'SPECIAL ROUND' : 'CHOOSE AN UPGRADE', W / 2, 92, 32, pick.special ? '#ff8a5c' : '#fff');
   for (const p of players) {
     const i = p.i, name = net.role ? (i === me() ? 'YOU' : 'FRIEND') : i ? (bot ? 'BOT' : 'PLAYER 2') : 'PLAYER 1', mid = cardRect(i, 0).x + 190;
     text(name + (pick.lock[i] ? ' - READY' : ''), mid, 142, 18, COL[i]);
@@ -855,14 +1165,15 @@ function drawPick() {
       g.fillStyle = on ? '#3b3350' : '#211c2b'; g.fillRect(c.x, c.y, c.w, c.h);
       g.fillStyle = GCOL[u.g]; g.fillRect(c.x, c.y, 6, c.h);
       text(u.n, c.x + 22, c.y + 36, 20, GCOL[u.g], 'left');
-      text({ sword: 'Sword', passive: 'Passive', stat: 'Stat' }[u.g], c.x + c.w - 14, c.y + 34, 13, '#a79fb8', 'right');
-      text(u.d(lv + 1), c.x + 22, c.y + 65, 13, '#e6e1ee', 'left');
-      for (let n = 0; n < u.max; n++) circle(c.x + 27 + n * 15, c.y + 87, 4, n < lv ? GCOL[u.g] : n === lv ? '#fff' : '#4a4259');
+      text({ team: 'Team: pick together', solo: 'Solo', sword: 'Sword', passive: 'Passive', stat: 'Stat' }[u.g], c.x + c.w - 14, c.y + 34, 13, '#a79fb8', 'right');
+      (L(p, 'ninja') && NINJA_TEXT[id] || u.d)(lv + 1).split('\n').forEach((t, n) => text(t, c.x + 22, c.y + (u.g === 'team' || u.g === 'solo' ? 62 : 65) + n * 20, 13, '#e6e1ee', 'left'));
+      if (u.max > 1) for (let n = 0; n < u.max; n++) circle(c.x + 27 + n * 15, c.y + 87, 4, n < lv ? GCOL[u.g] : n === lv ? '#fff' : '#4a4259');
       g.globalAlpha = 1;
       if (on) drawHead(p, i ? c.x + c.w + 34 : c.x - 34, c.y + c.h / 2, pick.lock[i]);
     });
   }
-  text(pick.lock[0] !== pick.lock[1] ? 'Waiting for the other player' : 'Up / down to choose, action to lock in. Or click a card.', W / 2, 560, 14, '#a79fb8');
+  if (pickClash()) text('Team cards need both of you. One of you has to switch.', W / 2, 560, 15, '#ff9f50');
+  else text(pick.lock[0] !== pick.lock[1] ? 'Waiting for the other player' : 'Up / down to choose, action to lock in. Or click a card.', W / 2, 560, 14, '#a79fb8');
 }
 function drawTitle() {
   drawSword(W / 2 - 25, 95, -0.12, 3);
@@ -883,7 +1194,7 @@ function drawTitle() {
 // PeerJS's public broker introduces the two browsers; it does not carry the game.
 const PEER_SRC = 'https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js';
 const PEER_SRI = 'sha384-x0YgkOr/3UOZP2CRDxGW9e0Q+2Qjyr3uJrm4xU32Y7ZCNAo7Cc7bjhrZMi/dwczu';
-const NET_V = 2, INTERP_MS = 40;
+const NET_V = 4, INTERP_MS = 40;
 const net = { role: null, open: false, note: '', peer: null, conn: null, ev: [], seq: 0, inSeq: 0, input: null, actQ: false, dodgeQ: false, snaps: [], off: null, seen: 0, tries: 0, was: false, px: 0, py: 0, pw: false };
 const me = () => net.role === 'guest' ? 1 : 0;
 const el = id => document.getElementById(id), lobby = el('lobby');
@@ -987,17 +1298,17 @@ function netClose() {
 const round = (k, v) => typeof v === 'number' ? Math.round(v * 1000) / 1000 : v;
 function netSend(o) { try { if (net.open) net.conn.send(JSON.stringify(o, round)); } catch {} }
 
-const PF = ['x', 'y', 'hp', 'face', 'inv', 'dodgeT', 'hold', 'anim', 'animKind', 'down', 'revive', 'sq', 'sqA', 'tryT', 'lv'];
-const SF = ['mode', 'by', 'x', 'y', 'vx', 'vy', 'spin', 'tid'];
+const PF = ['x', 'y', 'hp', 'face', 'inv', 'dodgeT', 'hold', 'anim', 'animKind', 'down', 'revive', 'sq', 'sqA', 'tryT', 'lv', 'shield'];
+const SF = ['mode', 'by', 'x', 'y', 'vx', 'vy', 'spin', 'tid', 'boom', 'back', 'fuse', 'over'];
 const LISTS = {
-  foes: ['id', 'kind', 'x', 'y', 'r', 'spawn', 'wind', 'flash', 'stun', 'chill'], bolts: ['id', 'x', 'y', 'r'],
-  shots: ['id', 'x', 'y', 'vx', 'vy', 'by'], worms: ['id', 'x', 'y', 'a'], fires: ['x', 'y', 't'],
+  foes: ['id', 'kind', 'x', 'y', 'r', 'spawn', 'wind', 'flash', 'stun', 'chill', 'venom'], bolts: ['id', 'x', 'y', 'r'],
+  shots: ['id', 'x', 'y', 'vx', 'vy', 'by', 'kind'], worms: ['id', 'x', 'y', 'a', 'by', 'pet', 'sk'], balls: ['id', 'x', 'y'], fires: ['x', 'y', 't'], bombs: ['x', 'y', 't'],
 };
 const pack = (o, f) => f.map(k => o[k]);
 const unpack = (a, f) => Object.fromEntries(f.map((k, i) => [k, a[i]]));
 function sendSnapshot() {
   if (!net.open || (net.conn.dataChannel?.bufferedAmount || 0) > 150000) return;
-  const lists = { foes, bolts, shots, worms, fires };
+  const lists = { foes, bolts, shots, worms, fires, bombs, balls };
   netSend({ k: 's', t: performance.now(), p: players.map(p => pack(p, PF)), w: pack(sword, SF),
     l: Object.fromEntries(Object.keys(LISTS).map(n => [n, lists[n].map(o => pack(o, LISTS[n]))])),
     g: [state, wave, kills, combo, bestCombo, heat, heatT, time], c: pick, e: net.ev });
@@ -1055,8 +1366,8 @@ function guestTick(dt) {
     const w = unpack(A.w, SF), w2 = B && unpack(B.w, SF);
     Object.assign(sword, w2 && w2.mode === w.mode && w2.tid === w.tid ? blend(w, w2) : w);
     sword.trail = sword.mode === 'fly' ? [...trail, { x: sword.x, y: sword.y }].slice(-12) : [];
-    const read = n => { const next = B && new Map(B.l[n].map(b => [b[0], b])); return A.l[n].map(a => blend(unpack(a, LISTS[n]), n !== 'fires' && next?.has(a[0]) ? unpack(next.get(a[0]), LISTS[n]) : null)); };
-    foes = read('foes'); bolts = read('bolts'); shots = read('shots'); worms = read('worms'); fires = read('fires');
+    const read = n => { const next = B && new Map(B.l[n].map(b => [b[0], b])); return A.l[n].map(a => blend(unpack(a, LISTS[n]), n !== 'fires' && n !== 'bombs' && next?.has(a[0]) ? unpack(next.get(a[0]), LISTS[n]) : null)); };
+    foes = read('foes'); bolts = read('bolts'); shots = read('shots'); worms = read('worms'); fires = read('fires'); bombs = read('bombs'); balls = read('balls');
     [state, wave, kills, combo, bestCombo, heat, heatT, time] = A.g; pick = A.c;
     // My own hero answers at once and drifts back to where the host says it is.
     const p = players[1], sx = p.x, sy = p.y, err = Math.hypot(sx - net.px, sy - net.py);
@@ -1072,7 +1383,7 @@ function guestTick(dt) {
   }
   let f = 0;
   const p = players[1];
-  if (mine.act && !net.pw && state === 'play' && sword.mode === 'fly' && sword.by === 0 && p.tryT < 0) {
+  if (mine.act && !net.pw && state === 'play' && incoming(p) && p.tryT < 0) {
     p.tryT = 1;
     f = Math.max(0, dist(sword, p) - catchR(p)) / Math.hypot(sword.vx, sword.vy) <= perfectWin(p) ? sword.tid : -sword.tid;
   }
@@ -1093,8 +1404,8 @@ function tick() {
   if (stop > 0) { stop -= STEP; return; }
   let s = fx.slowT > 0 ? fx.slowS : 1;
   if (T.slowmo && sword.mode === 'fly') {
-    const q = players[1 - sword.by];
-    if (!q.down && dist(sword, q) < T.approachDist + catchR(q)) s = Math.min(s, T.approachSlow);
+    const q = catcher();
+    if (!q.down && incoming(q) && dist(sword, q) < T.approachDist + catchR(q)) s = Math.min(s, T.approachSlow);
   }
   update(STEP * s); queued.clear();
 }
